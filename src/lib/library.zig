@@ -1,0 +1,461 @@
+//! A snapshot of a pack library. Serialize changes to one Library and one
+//! host slot. Borrowed metadata expires on refresh or successful publication.
+//! File handles are independent and thread-safe while their versions are pinned.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+pub const block = @import("blockdev.zig");
+pub const bind = @import("bind.zig").bind;
+pub const disk = @import("format.zig");
+pub const lease = @import("lease.zig");
+pub const File = @import("file.zig");
+const Library = @This();
+const BlockDev = block.BlockDev;
+const Lease = lease.Lease;
+const chunk_size = 1024 * 1024;
+
+allocator: Allocator,
+arena: std.heap.ArenaAllocator,
+dev: BlockDev,
+header: disk.Header,
+table: disk.Table,
+
+pub const FormatOptions = struct {
+    table_bytes: u32 = disk.default_table_bytes,
+    uuid: ?disk.Uuid = null,
+};
+
+pub const Writer = struct { host: lease.Host, clock: lease.Clock };
+
+pub const Source = struct {
+    path: []const u8,
+    content: union(enum) {
+        bytes: []const u8,
+        local: struct { dir: Io.Dir, io: Io, size: u64 },
+    },
+
+    fn size(s: Source) u64 {
+        return switch (s.content) {
+            .bytes => |b| b.len,
+            .local => |f| f.size,
+        };
+    }
+};
+
+pub const Collection = struct {
+    versions: usize = 0,
+    file_bytes: u64 = 0,
+    orphan_bytes: u64 = 0,
+    pinned_versions: usize = 0,
+};
+
+/// Destructively initialize an exclusively owned namespace.
+pub fn format(io: Io, dev: BlockDev, opts: FormatOptions) !void {
+    var uuid: disk.Uuid = undefined;
+    if (opts.uuid) |id| {
+        uuid = id;
+    } else {
+        io.random(&uuid);
+        uuid[6] = uuid[6] & 15 | 64;
+        uuid[8] = uuid[8] & 63 | 128;
+    }
+    var h: disk.Header = .{
+        .uuid = uuid,
+        .generation = 0,
+        .active = 1,
+        .table_bytes = opts.table_bytes,
+        .lba_bytes = dev.lba_bytes,
+    };
+    try h.validate(dev);
+    const zero: disk.Page = @splat(0);
+    for (0..3 + disk.host_count) |i| try dev.writeAt(&zero, i * disk.page);
+    try dev.flush();
+    const empty: disk.Table = .{ .high_water = h.dataOffset() };
+    var buf: disk.Page = undefined;
+    try writeSnapshot(dev, &h, &empty, &buf, null);
+    h.active = 0;
+    h.generation = 1;
+    try writeSnapshot(dev, &h, &empty, &buf, null);
+}
+
+fn writeSnapshot(dev: BlockDev, h: *disk.Header, table: *const disk.Table, buf: []u8, guard: ?*Lease) !void {
+    h.used = try table.encodedSize(h.table_bytes);
+    @memset(buf, 0);
+    try table.encode(buf[0..h.used]);
+    h.table_crc = disk.Crc.hash(buf[0..h.used]);
+    if (guard) |l| try l.renew();
+    try dev.writeAt(buf, h.tableOffset());
+    try dev.flush();
+    if (guard) |l| try l.renew();
+    try dev.writeAt(&h.encode(), @as(u64, h.active) * disk.page);
+    try dev.flush();
+}
+
+fn headers(dev: BlockDev) ![2]?disk.Header {
+    var pages: [2]disk.Page = undefined;
+    try dev.readAt(std.mem.asBytes(&pages), 0);
+    var result: [2]?disk.Header = .{ null, null };
+    for (&pages, 0..) |*buf, i| {
+        const h = disk.Header.decode(buf, @intCast(i)) catch |err| switch (err) {
+            error.BadHeader => continue,
+            else => return err,
+        };
+        try h.validate(dev);
+        result[i] = h;
+    }
+    if (result[0] == null or (result[1] != null and result[1].?.generation > result[0].?.generation))
+        std.mem.swap(?disk.Header, &result[0], &result[1]);
+    return result;
+}
+
+/// Load the newest intact header/table pair. Device errors propagate so a writer
+/// cannot mistake a temporarily unreadable current table for an older library.
+pub fn open(a: Allocator, dev: BlockDev) !Library {
+    for (try headers(dev)) |candidate| {
+        const h = candidate orelse continue;
+        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer arena.deinit();
+        const buf = try arena.allocator().alloc(u8, std.mem.alignForward(usize, h.used, disk.page));
+        try dev.readAt(buf, h.tableOffset());
+        if (disk.Crc.hash(buf[0..h.used]) != h.table_crc) {
+            arena.deinit();
+            continue;
+        }
+        const table = try disk.Table.decode(arena.allocator(), buf[0..h.used], h, dev.capacity_bytes);
+        return .{ .allocator = a, .arena = arena, .dev = dev, .header = h, .table = table };
+    }
+    return error.NoValidSuperblock;
+}
+
+/// Free this snapshot. The caller retains the device.
+pub fn deinit(self: *Library) void {
+    self.arena.deinit();
+    self.* = undefined;
+}
+
+fn latest(self: *const Library) !Library {
+    var fresh = try open(self.allocator, self.dev);
+    errdefer fresh.deinit();
+    if (!std.mem.eql(u8, &self.header.uuid, &fresh.header.uuid) or fresh.header.generation < self.header.generation)
+        return error.LibraryChanged;
+    return fresh;
+}
+
+// A path migration must not cause even a host slot write on a different
+// library. Writers still reload the full table after winning the lease.
+fn checkNamespace(self: *const Library) !void {
+    const h = (try headers(self.dev))[0] orelse return error.NoValidSuperblock;
+    if (!std.mem.eql(u8, &h.uuid, &self.header.uuid) or h.generation < self.header.generation)
+        return error.LibraryChanged;
+}
+
+fn acquire(self: *const Library, writer: Writer) !Lease {
+    try self.checkNamespace();
+    return Lease.acquire(self.allocator, self.dev, writer.host, writer.clock);
+}
+
+/// Reload after a migration or after other hosts have published.
+pub fn refresh(self: *Library) !void {
+    const fresh = try self.latest();
+    self.deinit();
+    self.* = fresh;
+}
+
+/// Return current sealed versions. Free the outer slice with a, contents are borrowed.
+pub fn listPacks(self: *const Library, a: Allocator) ![]const disk.Pack {
+    var visible: std.ArrayList(disk.Pack) = .empty;
+    errdefer visible.deinit(a);
+    for (self.table.packs.items) |p| if (p.state == .sealed) try visible.append(a, p);
+    return visible.toOwnedSlice(a);
+}
+
+fn lookup(self: *const Library, name: []const u8) !*disk.Pack {
+    for (self.table.packs.items) |*p| {
+        if (p.state == .sealed and std.mem.eql(u8, p.name, name)) return p;
+    }
+    return error.PackNotFound;
+}
+
+/// Borrow the file records for the visible version of a pack.
+pub fn listFiles(self: *const Library, name: []const u8) ![]const disk.File {
+    return (try self.lookup(name)).files;
+}
+
+/// Look up the metadata for a single relative path.
+pub fn stat(self: *const Library, name: []const u8, path: []const u8) !disk.File {
+    for (try self.listFiles(name)) |f| if (std.mem.eql(u8, f.path, path)) return f;
+    return error.FileNotFound;
+}
+
+/// Obtain a value handle. Pin its ref with heartbeat before doing remote reads.
+pub fn openFile(self: *const Library, name: []const u8, path: []const u8) !File {
+    const f = try self.stat(name, path);
+    return .{ .dev = self.dev, .uuid = self.header.uuid, .ref = (try self.lookup(name)).ref, .size = f.length, .offset = f.offset, .crc32c = f.crc32c };
+}
+
+/// Check a handle against a freshly opened namespace before resuming I/O there.
+pub fn revalidate(self: *const Library, file: File) !void {
+    if (std.mem.eql(u8, &self.header.uuid, &file.uuid)) {
+        for (self.table.packs.items) |p| if (p.ref.eql(file.ref)) {
+            for (p.files) |f| if (f.offset == file.offset and f.length == file.size and f.crc32c == file.crc32c) return;
+        };
+    }
+    return error.PackChanged;
+}
+
+/// Update only this host's slot. Newly acquired pins must still be visible
+/// after registration. Existing live pins may outlast replacement or removal.
+pub fn heartbeat(self: *const Library, host: lease.Host, refs: []const disk.PackRef, clock: lease.Clock) !void {
+    try self.checkNamespace();
+    const old = try lease.readSlot(self.dev, host.slot);
+    const now = clock.now();
+    var continuous = true;
+    for (refs) |ref| if (!old.confirmed or !old.protects(ref, now)) {
+        continuous = false;
+        break;
+    };
+    try lease.writePins(self.dev, host, refs, now, continuous);
+    if (continuous) return;
+
+    // GC sees provisional pins. A failed validation (even if the cleanup
+    // write fails) cannot establish a pin that the next call may trust.
+    errdefer lease.writePins(self.dev, host, if (old.confirmed and old.live(now)) old.pins() else &.{}, now, true) catch {};
+    var fresh = try self.latest();
+    defer fresh.deinit();
+    for (refs) |ref| {
+        if (old.confirmed and old.protects(ref, now)) continue;
+        for (fresh.table.packs.items) |p| {
+            if (p.state == .sealed and p.ref.eql(ref)) break;
+        } else return error.PackChanged;
+    }
+    const end = clock.now();
+    if (end -| now > 3 * @as(u64, host.heartbeat_ms)) return error.PinExpired;
+    try lease.writePins(self.dev, host, refs, end, true);
+}
+
+fn nextGeneration(self: *const Library) !u64 {
+    return std.math.add(u64, self.header.generation, 1) catch error.GenerationOverflow;
+}
+
+fn publish(self: *Library, work: *Library, guard: *Lease) !void {
+    work.header.active ^= 1;
+    work.header.generation = try work.nextGeneration();
+    const size = try work.table.encodedSize(work.header.table_bytes);
+    const buf = try self.allocator.alloc(u8, std.mem.alignForward(usize, size, disk.page));
+    defer self.allocator.free(buf);
+    try writeSnapshot(self.dev, &work.header, &work.table, buf, guard);
+    std.mem.swap(Library, self, work);
+}
+
+// Free extents and high water are committed only by the A/B swap. A single
+// durable reservation, keyed to its base generation, accounts for unpublished
+// allocations. Aborting it restores the entire prior allocation map atomically.
+// A later writer may also roll it back implicitly by replacing the reservation.
+fn reserve(self: *const Library, bytes: u64, guard: *Lease) !void {
+    var buf: disk.Page = @splat(0);
+    if (bytes != 0) {
+        @memcpy(buf[0..16], &self.header.uuid);
+        std.mem.writeInt(u64, buf[16..24], self.header.generation, .little);
+        std.mem.writeInt(u64, buf[24..32], bytes, .little);
+        std.mem.writeInt(u32, buf[32..36], disk.Crc.hash(buf[0..32]), .little);
+    }
+    try guard.renew();
+    try self.dev.writeAt(&buf, disk.journal_offset);
+    try self.dev.flush();
+}
+
+fn pending(self: *const Library) !u64 {
+    var buf: disk.Page = undefined;
+    try self.dev.readAt(&buf, disk.journal_offset);
+    if (!std.mem.eql(u8, buf[0..16], &self.header.uuid) or
+        std.mem.readInt(u64, buf[16..24], .little) != self.header.generation or
+        std.mem.readInt(u32, buf[32..36], .little) != disk.Crc.hash(buf[0..32])) return 0;
+    return std.mem.readInt(u64, buf[24..32], .little);
+}
+
+/// Free space in this snapshot, excluding reservations until collection or the
+/// next writer rolls them back. Only whole file allocation units are usable.
+pub fn availableBytes(self: *const Library) !u64 {
+    var bytes = std.mem.alignBackward(u64, self.dev.capacity_bytes, disk.alignment) - self.table.high_water;
+    for (self.table.free.items) |extent| bytes += extent.length;
+    return bytes -| try self.pending();
+}
+
+fn stream(self: *Library, source: Source, f: *disk.File, buf: []u8, guard: *Lease) !void {
+    var file: ?Io.File = null;
+    if (source.content == .local) {
+        const local = source.content.local;
+        file = try local.dir.openFile(local.io, source.path, .{ .follow_symlinks = false });
+    }
+    defer if (file) |fd| fd.close(source.content.local.io);
+    var crc = disk.Crc.init();
+    var off: usize = 0;
+    while (off < f.length) {
+        const n = @min(buf.len, f.length - off);
+        const len = std.mem.alignForward(usize, n, self.dev.lba_bytes);
+        switch (source.content) {
+            .bytes => |b| @memcpy(buf[0..n], b[off..][0..n]),
+            .local => |s| if (try file.?.readPositionalAll(s.io, buf[0..n], off) != n) return error.SourceChanged,
+        }
+        crc.update(buf[0..n]);
+        @memset(buf[n..len], 0);
+        try guard.renew();
+        try self.dev.writeAt(buf[0..len], f.offset + off);
+        off += n;
+    }
+    if (file) |fd| if (try fd.length(source.content.local.io) != f.length) return error.SourceChanged;
+    f.crc32c = crc.final();
+}
+
+fn verifyFiles(self: *const Library, files: []const disk.File, buf: []u8, guard: ?*Lease) !void {
+    for (files) |f| {
+        var crc = disk.Crc.init();
+        var off: usize = 0;
+        while (off < f.length) {
+            const n = @min(buf.len, f.length - off);
+            if (guard) |l| try l.renew();
+            try self.dev.readAt(buf[0..std.mem.alignForward(usize, n, self.dev.lba_bytes)], f.offset + off);
+            crc.update(buf[0..n]);
+            off += n;
+        }
+        if (crc.final() != f.crc32c) return error.ChecksumMismatch;
+    }
+}
+
+/// Read and checksum every byte of a pinned pack.
+pub fn verify(self: *const Library, name: []const u8) !void {
+    const buf = try self.allocator.alloc(u8, chunk_size);
+    defer self.allocator.free(buf);
+    try self.verifyFiles(try self.listFiles(name), buf, null);
+}
+
+/// Stream one pack, verify it on the device, then publish. Reusing the name
+/// creates a new version while retaining all older allocations until gc.
+pub fn upload(self: *Library, writer: Writer, name: []const u8, sources: []const Source) !disk.PackRef {
+    if (!disk.validName(name)) return error.InvalidName;
+    var guard = try self.acquire(writer);
+    errdefer guard.release() catch {};
+    var work = try self.latest();
+    defer work.deinit();
+    const a = work.arena.allocator();
+    const generation = try work.nextGeneration();
+    var id = generation;
+    for (work.table.packs.items) |*p| {
+        if (std.mem.eql(u8, p.name, name)) {
+            id = p.ref.id;
+            if (p.state == .sealed) p.state = .superseded;
+        }
+    }
+    const ref: disk.PackRef = .{ .id = id, .generation = generation };
+    const files = try a.alloc(disk.File, sources.len);
+    var paths = std.StringHashMap(void).init(self.allocator);
+    defer paths.deinit();
+    var bytes: u64 = 0;
+    for (sources, files) |s, *f| {
+        if (!disk.validPath(s.path)) return error.InvalidPath;
+        if ((try paths.getOrPut(s.path)).found_existing) return error.DuplicatePath;
+        f.* = .{ .path = try a.dupe(u8, s.path), .offset = try work.table.allocate(s.size(), self.dev.capacity_bytes), .length = s.size(), .crc32c = 0 };
+        bytes += try disk.padded(s.size());
+    }
+    // Every intermediate directory must remain distinct from all file names.
+    for (sources) |s| {
+        for (s.path, 0..) |ch, i| {
+            if (ch == '/' and paths.contains(s.path[0..i])) return error.ConflictingPath;
+        }
+    }
+    try work.table.packs.append(a, .{
+        .name = try a.dupe(u8, name),
+        .ref = ref,
+        .state = .sealed,
+        .writer_id = writer.host.id,
+        .created_ms = writer.clock.now(),
+        .files = files,
+    });
+    _ = try work.table.encodedSize(work.header.table_bytes);
+    const buf = try self.allocator.alloc(u8, chunk_size);
+    defer self.allocator.free(buf);
+    try work.reserve(bytes, &guard);
+    for (sources, files) |s, *f| try work.stream(s, f, buf, &guard);
+    try self.dev.flush();
+    try work.verifyFiles(files, buf, &guard);
+    try self.publish(&work, &guard);
+    try guard.release();
+    return ref;
+}
+
+/// Recursively stream regular files from an iterable directory. Reject symlinks.
+pub fn uploadDir(self: *Library, writer: Writer, name: []const u8, io: Io, dir: Io.Dir) !disk.PackRef {
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sources: std.ArrayList(Source) = .empty;
+    var walk = try dir.walk(a);
+    defer walk.deinit();
+    while (try walk.next(io)) |e| {
+        if (e.kind == .directory) continue;
+        if (e.kind != .file) return error.UnsupportedFile;
+        const info = try e.dir.statFile(io, e.basename, .{ .follow_symlinks = false });
+        try sources.append(a, .{ .path = try a.dupe(u8, e.path), .content = .{ .local = .{ .io = io, .dir = dir, .size = info.size } } });
+    }
+    return self.upload(writer, name, sources.items);
+}
+
+/// Hide the current version without freeing any blocks.
+pub fn rm(self: *Library, writer: Writer, name: []const u8) !void {
+    var guard = try self.acquire(writer);
+    errdefer guard.release() catch {};
+    var work = try self.latest();
+    defer work.deinit();
+    (try work.lookup(name)).state = .tombstoned;
+    try self.publish(&work, &guard);
+    try guard.release();
+}
+
+/// Report or reclaim unpinned obsolete versions and aborted reservations.
+/// A dry run neither acquires the lease nor writes to the namespace.
+pub fn gc(self: *Library, writer: Writer, dry_run: bool) !Collection {
+    var guard: ?Lease = if (dry_run) null else try self.acquire(writer);
+    errdefer if (guard) |*l| l.release() catch {};
+    var work = try self.latest();
+    defer work.deinit();
+    const now = writer.clock.now();
+    const slots = try lease.readAll(self.allocator, self.dev);
+    defer self.allocator.free(slots);
+    var result: Collection = .{ .orphan_bytes = try work.pending() };
+    if (dry_run) for (slots) |*s| {
+        if (s.state == .held and s.expires > now) result.orphan_bytes = 0;
+    };
+    var keep: usize = 0;
+    for (work.table.packs.items) |p| {
+        var pinned = false;
+        if (p.state != .sealed) {
+            for (slots) |*s| if (s.protects(p.ref, now)) {
+                pinned = true;
+                result.pinned_versions += 1;
+                break;
+            };
+        }
+        if (p.state == .sealed or pinned) {
+            work.table.packs.items[keep] = p;
+            keep += 1;
+            continue;
+        }
+        result.versions += 1;
+        for (p.files) |f| {
+            const n = try disk.padded(f.length);
+            if (n == 0) continue;
+            try work.table.free.append(work.arena.allocator(), .{ .offset = f.offset, .length = n });
+            result.file_bytes += n;
+        }
+    }
+    if (guard) |*l| {
+        if (result.orphan_bytes > 0) try work.reserve(0, l);
+        if (result.versions != 0) {
+            work.table.packs.items.len = keep;
+            work.table.coalesce();
+            try self.publish(&work, l);
+        }
+        try l.release();
+    }
+    return result;
+}
