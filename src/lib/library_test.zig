@@ -172,12 +172,15 @@ test "interrupted publication has no visible pack and gc rolls back the reservat
     defer lib.deinit();
     var time: Time = .{};
     const w = time.writer();
+    const available = try lib.availableBytes();
     d.fault = .{ .op = .write, .off = disk.page, .prefix = 4095 };
     try t.expectError(error.Io, lib.upload(w, "lost", &.{source("x", "orphan")}));
     try lib.refresh();
     try t.expectError(error.PackNotFound, lib.listFiles("lost"));
     try t.expectEqual(disk.alignment, (try lib.gc(w, true)).orphan_bytes);
+    try t.expectEqual(available - disk.alignment, try lib.availableBytes());
     try t.expectEqual(disk.alignment, (try lib.gc(w, false)).orphan_bytes);
+    try t.expectEqual(available, try lib.availableBytes());
     try t.expectEqual(0, (try lib.gc(w, true)).orphan_bytes);
     _ = try lib.upload(w, "replacement", &.{source("x", "ok")});
     try t.expectEqual(lib.header.dataOffset(), (try lib.stat("replacement", "x")).offset);
@@ -241,6 +244,7 @@ test "invalid geometry, duplicate paths, full metadata and data are refused befo
     try t.expectError(error.InvalidPath, lib.upload(w, "m", &.{source("../x", "")}));
     try t.expectError(error.InvalidName, lib.upload(w, "a/b", &.{}));
     try t.expectError(error.DuplicatePath, lib.upload(w, "m", &.{ source("x", ""), source("x", "") }));
+    try t.expectError(error.ConflictingPath, lib.upload(w, "m", &.{ source("x/y", ""), source("x", "") }));
     try t.expectError(error.TableRegionFull, lib.upload(w, "m", &.{source(&huge, "")}));
     try t.expectError(error.NoSpaceLeft, lib.upload(w, "m", &.{.{ .path = "big", .content = .{ .local = .{ .io = io, .dir = tmp.dir, .size = 4 << 20 } } }}));
     try t.expectEqual(1, lib.header.generation);
@@ -303,4 +307,110 @@ test "simultaneous uploads allow only the elected host to publish" {
     try t.expectEqual(2, contender.header.generation);
     try t.expectError(error.PackNotFound, contender.listFiles("rival"));
     try contender.verify("winner");
+}
+
+test "failed replacement leaves the sealed version intact and withdraws write intent" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try Device.create(io, tmp.dir, "ns", 4 << 20, 4096);
+    defer d.close();
+    var lib = try init(&d);
+    defer lib.deinit();
+    var time: Time = .{};
+    const w = time.writer();
+    const ref = try lib.upload(w, "m", &.{source("f", "sealed")});
+    const old = try lib.openFile("m", "f");
+    const start = lib.table.high_water;
+    var inactive = lib.header;
+    inactive.active ^= 1;
+    const faults = [_]Device.Fault{
+        .{ .op = .write, .off = start, .prefix = 1 },
+        .{ .op = .flush, .skip = 3 }, // intent, acquisition, reservation, then file data
+        .{ .op = .read, .off = start },
+        .{ .op = .write, .off = inactive.tableOffset(), .prefix = 27 },
+        .{ .op = .flush, .skip = 4 }, // inactive table
+        .{ .op = .write, .off = @as(u64, inactive.active) * disk.page, .prefix = 2024 },
+    };
+    for (faults) |fault| {
+        d.fault = fault;
+        try t.expectError(error.Io, lib.upload(w, "m", &.{source("f", "broken")}));
+        try t.expect(d.fault == null);
+        try lib.refresh();
+        try t.expectEqual(ref.generation, lib.header.generation);
+        try t.expectEqual(.idle, (try Lib.lease.readSlot(d.dev(), w.host.slot)).state);
+        try lib.revalidate(old);
+        var b: [6]u8 = undefined;
+        _ = try old.readAt(&b, 0);
+        try t.expectEqualStrings("sealed", &b);
+    }
+    try t.expectEqual(disk.alignment, (try lib.gc(w, false)).orphan_bytes);
+}
+
+test "a changed namespace fails revalidation and cannot be mutated from a stale snapshot" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try Device.create(io, tmp.dir, "ns", 4 << 20, 4096);
+    defer d.close();
+    var lib = try init(&d);
+    defer lib.deinit();
+    var time: Time = .{};
+    const w = time.writer();
+    _ = try lib.upload(w, "m", &.{source("x", "original")});
+    const f = try lib.openFile("m", "x");
+    var other = try init(&d);
+    defer other.deinit();
+    _ = try other.upload(w, "m", &.{source("x", "original")});
+    try t.expectError(error.PackChanged, other.revalidate(f));
+    try t.expectError(error.LibraryChanged, lib.refresh());
+    const last = (try Lib.lease.readSlot(d.dev(), w.host.slot)).heartbeat;
+    try t.expectError(error.LibraryChanged, lib.rm(w, "m"));
+    try t.expectEqual(last, (try Lib.lease.readSlot(d.dev(), w.host.slot)).heartbeat);
+    try t.expectError(error.LibraryChanged, lib.heartbeat(reader, &.{f.ref}, w.clock));
+    try t.expectEqual(0, (try Lib.lease.readSlot(d.dev(), reader.slot)).id);
+    try other.verify("m");
+}
+
+test "load a configured pack into local cache while keeping another file remote" {
+    const Config = @import("config.zig");
+    const Cache = @import("cache.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try Device.create(io, tmp.dir, "ns", 4 << 20, 4096);
+    defer d.close();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data =
+        \\{"targets":{"lib":{"subnqn":"nqn.test","paths":[{"traddr":"10.0.0.1","trsvcid":4420}]}},
+        \\ "packs":{"m":{"target":"lib","cache_dir":"ssd","placement":[{"glob":"experts/**","mode":"remote"}]}}}
+    });
+    var cfg = try Config.open(a, io, tmp.dir, "config");
+    defer cfg.deinit();
+    const settings = try cfg.get();
+    const dir = try tmp.dir.createDirPathOpen(io, settings.packs.map.get("m").?.cache_dir, .{});
+    defer dir.close(io);
+    const cache: Cache = .{ .io = io, .dir = dir, .allocator = a };
+    var lib = try init(&d);
+    defer lib.deinit();
+    var time: Time = .{};
+    const w = time.writer();
+    const ref = try lib.upload(w, "m", &.{ source("config.json", "{}"), source("experts/q", "data") });
+    try lib.heartbeat(reader, &.{ref}, w.clock);
+    for (try lib.listFiles("m")) |entry| {
+        const f = try lib.openFile("m", entry.path);
+        const decision = try settings.decide("m", entry.path, f.size);
+        switch (decision.resolved) {
+            .local => {
+                const path = try cache.ensure(f, entry.path);
+                defer a.free(path);
+                var buf: [16]u8 = undefined;
+                try t.expectEqualStrings("{}", try dir.readFile(io, path, &buf));
+            },
+            .remote => {
+                var buf: [2]u8 = undefined;
+                _ = try f.readAt(&buf, 1);
+                try t.expectEqualStrings("at", &buf);
+                try t.expectEqual(.missing, try cache.state(f, entry.path, false));
+            },
+        }
+    }
+    try lib.heartbeat(reader, &.{}, w.clock);
+    try t.expectEqual(0, (try Lib.lease.readSlot(d.dev(), reader.slot)).count);
 }

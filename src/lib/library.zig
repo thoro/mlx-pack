@@ -141,6 +141,19 @@ fn latest(self: *const Library) !Library {
     return fresh;
 }
 
+// A path migration must not cause even a host slot write on a different
+// library. Writers still reload the full table after winning the lease.
+fn checkNamespace(self: *const Library) !void {
+    const h = (try headers(self.dev))[0] orelse return error.NoValidSuperblock;
+    if (!std.mem.eql(u8, &h.uuid, &self.header.uuid) or h.generation < self.header.generation)
+        return error.LibraryChanged;
+}
+
+fn acquire(self: *const Library, writer: Writer) !Lease {
+    try self.checkNamespace();
+    return Lease.acquire(self.allocator, self.dev, writer.host, writer.clock);
+}
+
 /// Reload after a migration or after other hosts have published.
 pub fn refresh(self: *Library) !void {
     const fresh = try self.latest();
@@ -193,6 +206,7 @@ pub fn revalidate(self: *const Library, file: File) !void {
 /// Update only this host's slot. Newly acquired pins must still be visible
 /// after registration. Existing live pins may outlast replacement or removal.
 pub fn heartbeat(self: *const Library, host: lease.Host, refs: []const disk.PackRef, clock: lease.Clock) !void {
+    try self.checkNamespace();
     const old = try lease.readSlot(self.dev, host.slot);
     const now = clock.now();
     var continuous = true;
@@ -259,6 +273,14 @@ fn pending(self: *const Library) !u64 {
     return std.mem.readInt(u64, buf[24..32], .little);
 }
 
+/// Free space in this snapshot, excluding reservations until collection or the
+/// next writer rolls them back. Only whole file allocation units are usable.
+pub fn availableBytes(self: *const Library) !u64 {
+    var bytes = std.mem.alignBackward(u64, self.dev.capacity_bytes, disk.alignment) - self.table.high_water;
+    for (self.table.free.items) |extent| bytes += extent.length;
+    return bytes -| try self.pending();
+}
+
 fn stream(self: *Library, source: Source, f: *disk.File, buf: []u8, guard: *Lease) !void {
     var file: ?Io.File = null;
     if (source.content == .local) {
@@ -311,7 +333,7 @@ pub fn verify(self: *const Library, name: []const u8) !void {
 /// creates a new version while retaining all older allocations until gc.
 pub fn upload(self: *Library, writer: Writer, name: []const u8, sources: []const Source) !disk.PackRef {
     if (!disk.validName(name)) return error.InvalidName;
-    var guard = try Lease.acquire(self.allocator, self.dev, writer.host, writer.clock);
+    var guard = try self.acquire(writer);
     errdefer guard.release() catch {};
     var work = try self.latest();
     defer work.deinit();
@@ -334,6 +356,12 @@ pub fn upload(self: *Library, writer: Writer, name: []const u8, sources: []const
         if ((try paths.getOrPut(s.path)).found_existing) return error.DuplicatePath;
         f.* = .{ .path = try a.dupe(u8, s.path), .offset = try work.table.allocate(s.size(), self.dev.capacity_bytes), .length = s.size(), .crc32c = 0 };
         bytes += try disk.padded(s.size());
+    }
+    // Every intermediate directory must remain distinct from all file names.
+    for (sources) |s| {
+        for (s.path, 0..) |ch, i| {
+            if (ch == '/' and paths.contains(s.path[0..i])) return error.ConflictingPath;
+        }
     }
     try work.table.packs.append(a, .{
         .name = try a.dupe(u8, name),
@@ -374,7 +402,7 @@ pub fn uploadDir(self: *Library, writer: Writer, name: []const u8, io: Io, dir: 
 
 /// Hide the current version without freeing any blocks.
 pub fn rm(self: *Library, writer: Writer, name: []const u8) !void {
-    var guard = try Lease.acquire(self.allocator, self.dev, writer.host, writer.clock);
+    var guard = try self.acquire(writer);
     errdefer guard.release() catch {};
     var work = try self.latest();
     defer work.deinit();
@@ -386,7 +414,7 @@ pub fn rm(self: *Library, writer: Writer, name: []const u8) !void {
 /// Report or reclaim unpinned obsolete versions and aborted reservations.
 /// A dry run neither acquires the lease nor writes to the namespace.
 pub fn gc(self: *Library, writer: Writer, dry_run: bool) !Collection {
-    var guard: ?Lease = if (dry_run) null else try Lease.acquire(self.allocator, self.dev, writer.host, writer.clock);
+    var guard: ?Lease = if (dry_run) null else try self.acquire(writer);
     errdefer if (guard) |*l| l.release() catch {};
     var work = try self.latest();
     defer work.deinit();

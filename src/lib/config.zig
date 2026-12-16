@@ -105,6 +105,11 @@ test "design JSON, atomic path replacement and invalid reload preserve a usable 
     var c = try open(t.allocator, t.io, tmp.dir, "config");
     defer c.deinit();
     try t.expect(!try c.reload());
+    const same = try tmp.dir.openFile(t.io, "config", .{ .mode = .read_write });
+    defer same.close(t.io);
+    try same.setTimestamps(t.io, .{ .modify_timestamp = .{ .new = .zero } });
+    try t.expect(try c.reload());
+    try t.expect(!try c.reload());
     const before = try c.get();
     try t.expectEqual(98, before.local_reserve_gib);
     try t.expectEqual(4420, before.targets.map.get("dsv41-r0").?.paths[0].trsvcid);
