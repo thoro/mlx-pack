@@ -51,6 +51,7 @@ pub const Slot = struct {
     lease_ms: u32 = 0,
     name_len: u8 = 0,
     name_buf: [max_name]u8 = undefined,
+    confirmed: bool = false,
     count: u16 = 0,
     refs: [max_pins]disk.PackRef = undefined,
 
@@ -88,6 +89,7 @@ pub const Slot = struct {
         w.writeInt(u32, s.lease_ms, .little) catch unreachable;
         w.writeByte(s.name_len) catch unreachable;
         w.writeAll(s.name()) catch unreachable;
+        w.writeByte(@intFromBool(s.confirmed)) catch unreachable;
         w.writeInt(u16, s.count, .little) catch unreachable;
         for (s.pins()) |p| {
             w.writeInt(u64, p.id, .little) catch unreachable;
@@ -114,6 +116,7 @@ pub const Slot = struct {
         };
         if (s.name_len > max_name or s.id == 0 or s.interval == 0) return error.CorruptHostSlot;
         @memcpy(s.name_buf[0..s.name_len], try r.take(s.name_len));
+        s.confirmed = try r.takeByte() == 1;
         s.count = try r.takeInt(u16, .little);
         if (s.count > max_pins) return error.CorruptHostSlot;
         for (s.refs[0..s.count]) |*p| {
@@ -165,10 +168,12 @@ fn owned(dev: BlockDev, h: Host, now: u64) !Slot {
     return s;
 }
 
-/// Replace the host's pins. Validate new pins against the visible table after writing.
-pub fn heartbeat(dev: BlockDev, host: Host, refs: []const disk.PackRef, now: u64) !void {
+/// Low-level slot update. Unconfirmed pins block collection but cannot
+/// establish continuity across heartbeats until the table has been checked.
+pub fn writePins(dev: BlockDev, host: Host, refs: []const disk.PackRef, now: u64, confirmed: bool) !void {
     if (refs.len > max_pins) return error.HostSlotFull;
     var s = try owned(dev, host, now);
+    s.confirmed = confirmed;
     s.count = @intCast(refs.len);
     @memcpy(s.refs[0..refs.len], refs);
     try s.write(dev, host.slot);
@@ -193,6 +198,7 @@ pub const Lease = struct {
     }
 
     fn finish(l: *Lease, a: Allocator) !void {
+        const scan_start = l.clock.now();
         const slots = try readAll(a, l.dev);
         defer a.free(slots);
         const now = l.clock.now();
@@ -200,7 +206,7 @@ pub const Lease = struct {
         if (now <= l.slot.started + l.slot.lease_ms or now >= l.slot.expires or
             own.id != l.slot.id or own.started != l.slot.started or own.state != .intent) return error.LeaseLost;
         for (slots, 0..) |*s, i| {
-            if (i == l.index or s.state == .idle or s.expires <= now) continue;
+            if (i == l.index or s.state == .idle or s.expires <= scan_start) continue;
             // A live holder always wins. Simultaneous intents use the slot as tie breaker.
             if (s.state == .held or s.started > l.slot.started or
                 (s.started == l.slot.started and i < l.index)) return error.LeaseBusy;
@@ -280,9 +286,9 @@ test "racing intents elect one holder, renewal excludes a newcomer and expiry pe
     first = try Lease.acquire(t.allocator, d.dev(), a, c);
     try first.release();
     try t.expectEqual(.idle, (try readSlot(d.dev(), 0)).state);
-    try t.expectError(error.HostSlotInUse, heartbeat(d.dev(), .{ .slot = 0, .id = 3, .name = "c" }, &.{}, ms));
+    try t.expectError(error.HostSlotInUse, writePins(d.dev(), .{ .slot = 0, .id = 3, .name = "c" }, &.{}, ms, true));
     d.fault = .{ .op = .write, .prefix = 16 };
-    try t.expectError(error.Io, heartbeat(d.dev(), b, &.{}, ms));
+    try t.expectError(error.Io, writePins(d.dev(), b, &.{}, ms, true));
     try t.expectError(error.CorruptHostSlot, readSlot(d.dev(), b.slot));
     try t.expect(Clock.system(&t.io).now() > 0);
 }

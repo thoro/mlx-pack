@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 pub const block = @import("blockdev.zig");
+pub const bind = @import("bind.zig").bind;
 pub const disk = @import("format.zig");
 pub const lease = @import("lease.zig");
 pub const File = @import("file.zig");
@@ -194,21 +195,28 @@ pub fn revalidate(self: *const Library, file: File) !void {
 pub fn heartbeat(self: *const Library, host: lease.Host, refs: []const disk.PackRef, clock: lease.Clock) !void {
     const old = try lease.readSlot(self.dev, host.slot);
     const now = clock.now();
-    try lease.heartbeat(self.dev, host, refs, now);
-    var check = false;
-    for (refs) |ref| if (!old.protects(ref, now)) {
-        check = true;
+    var continuous = true;
+    for (refs) |ref| if (!old.confirmed or !old.protects(ref, now)) {
+        continuous = false;
         break;
     };
-    if (!check) return;
+    try lease.writePins(self.dev, host, refs, now, continuous);
+    if (continuous) return;
+
+    // GC sees provisional pins. A failed validation (even if the cleanup
+    // write fails) cannot establish a pin that the next call may trust.
+    errdefer lease.writePins(self.dev, host, if (old.confirmed and old.live(now)) old.pins() else &.{}, now, true) catch {};
     var fresh = try self.latest();
     defer fresh.deinit();
     for (refs) |ref| {
-        if (old.protects(ref, now)) continue;
+        if (old.confirmed and old.protects(ref, now)) continue;
         for (fresh.table.packs.items) |p| {
             if (p.state == .sealed and p.ref.eql(ref)) break;
         } else return error.PackChanged;
     }
+    const end = clock.now();
+    if (end -| now > 3 * @as(u64, host.heartbeat_ms)) return error.PinExpired;
+    try lease.writePins(self.dev, host, refs, end, true);
 }
 
 fn nextGeneration(self: *const Library) !u64 {
@@ -304,7 +312,7 @@ pub fn verify(self: *const Library, name: []const u8) !void {
 pub fn upload(self: *Library, writer: Writer, name: []const u8, sources: []const Source) !disk.PackRef {
     if (!disk.validName(name)) return error.InvalidName;
     var guard = try Lease.acquire(self.allocator, self.dev, writer.host, writer.clock);
-    defer guard.release() catch {};
+    errdefer guard.release() catch {};
     var work = try self.latest();
     defer work.deinit();
     const a = work.arena.allocator();
@@ -343,6 +351,7 @@ pub fn upload(self: *Library, writer: Writer, name: []const u8, sources: []const
     try self.dev.flush();
     try work.verifyFiles(files, buf, &guard);
     try self.publish(&work, &guard);
+    try guard.release();
     return ref;
 }
 
@@ -366,24 +375,28 @@ pub fn uploadDir(self: *Library, writer: Writer, name: []const u8, io: Io, dir: 
 /// Hide the current version without freeing any blocks.
 pub fn rm(self: *Library, writer: Writer, name: []const u8) !void {
     var guard = try Lease.acquire(self.allocator, self.dev, writer.host, writer.clock);
-    defer guard.release() catch {};
+    errdefer guard.release() catch {};
     var work = try self.latest();
     defer work.deinit();
     (try work.lookup(name)).state = .tombstoned;
     try self.publish(&work, &guard);
+    try guard.release();
 }
 
 /// Report or reclaim unpinned obsolete versions and aborted reservations.
 /// A dry run neither acquires the lease nor writes to the namespace.
 pub fn gc(self: *Library, writer: Writer, dry_run: bool) !Collection {
     var guard: ?Lease = if (dry_run) null else try Lease.acquire(self.allocator, self.dev, writer.host, writer.clock);
-    defer if (guard) |*l| l.release() catch {};
+    errdefer if (guard) |*l| l.release() catch {};
     var work = try self.latest();
     defer work.deinit();
+    const now = writer.clock.now();
     const slots = try lease.readAll(self.allocator, self.dev);
     defer self.allocator.free(slots);
-    const now = writer.clock.now();
     var result: Collection = .{ .orphan_bytes = try work.pending() };
+    if (dry_run) for (slots) |*s| {
+        if (s.state == .held and s.expires > now) result.orphan_bytes = 0;
+    };
     var keep: usize = 0;
     for (work.table.packs.items) |p| {
         var pinned = false;
@@ -414,6 +427,7 @@ pub fn gc(self: *Library, writer: Writer, dry_run: bool) !Collection {
             work.table.coalesce();
             try self.publish(&work, l);
         }
+        try l.release();
     }
     return result;
 }

@@ -246,3 +246,61 @@ test "invalid geometry, duplicate paths, full metadata and data are refused befo
     try t.expectEqual(1, lib.header.generation);
     try t.expectEqual(0, (try lib.gc(w, true)).orphan_bytes);
 }
+
+test "rejected or interrupted pin registration cannot become a trusted pin on retry" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try Device.create(io, tmp.dir, "ns", 4 << 20, 4096);
+    defer d.close();
+    var lib = try init(&d);
+    defer lib.deinit();
+    var time: Time = .{};
+    const w = time.writer();
+    const ref = try lib.upload(w, "m", &.{source("x", "old")});
+    var stale = try Lib.open(a, d.dev());
+    defer stale.deinit();
+    try lib.rm(w, "m");
+    for (0..2) |_| try t.expectError(error.PackChanged, stale.heartbeat(reader, &.{ref}, w.clock));
+    try t.expectEqual(0, (try Lib.lease.readSlot(d.dev(), reader.slot)).count);
+    d.fault = .{ .op = .flush };
+    try t.expectError(error.Io, stale.heartbeat(reader, &.{ref}, w.clock));
+    try t.expect(!(try Lib.lease.readSlot(d.dev(), reader.slot)).confirmed);
+    try t.expectError(error.PackChanged, stale.heartbeat(reader, &.{ref}, w.clock));
+    try t.expectEqual(1, (try lib.gc(w, false)).versions);
+}
+
+test "simultaneous uploads allow only the elected host to publish" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try Device.create(io, tmp.dir, "ns", 4 << 20, 4096);
+    defer d.close();
+    var lib = try init(&d);
+    defer lib.deinit();
+    var contender = try Lib.open(a, d.dev());
+    defer contender.deinit();
+    const Race = struct {
+        time: Time = .{},
+        other: *Lib,
+        attempted: bool = false,
+        fn now(ptr: *anyopaque) u64 {
+            const race: *@This() = @ptrCast(@alignCast(ptr));
+            return race.time.ms;
+        }
+        fn sleep(ptr: *anyopaque, wait: u64) !void {
+            const race: *@This() = @ptrCast(@alignCast(ptr));
+            var rival = race.time.writer();
+            rival.host = .{ .slot = 4, .id = 9, .name = "rival", .lease_ms = @intCast(wait - 1) };
+            try t.expectError(error.LeaseBusy, race.other.upload(rival, "rival", &.{source("r", "rival")}));
+            race.attempted = true;
+        }
+    };
+    var race: Race = .{ .other = &contender };
+    var w = race.time.writer();
+    w.clock = .{ .ctx = &race, .nowFn = Race.now, .sleepFn = Race.sleep };
+    _ = try lib.upload(w, "winner", &.{source("x", "winner")});
+    try t.expect(race.attempted);
+    try contender.refresh();
+    try t.expectEqual(2, contender.header.generation);
+    try t.expectError(error.PackNotFound, contender.listFiles("rival"));
+    try contender.verify("winner");
+}

@@ -9,6 +9,7 @@ test {
     _ = @import("blockdev_file.zig");
     _ = disk;
     _ = Library;
+    _ = Library.bind;
     _ = Config;
     _ = Cache;
     _ = placement;
