@@ -181,3 +181,25 @@ test "transport SGL and inline Connect capsule have spec wire offsets" {
     const connect = Request.init(0x7f, 1, &.{}, &data, true);
     try t.expectEqualSlices(u8, &.{ 0, 4, 0, 0, 0, 0, 0, 1 }, connect.header.bytes[40..48]);
 }
+
+test "bad DATAO sends H2CTermReq without touching the read destination" {
+    const t = std.testing;
+    const c = std.c;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    const host = Connection{ .fd = pair[0], .cpda = 0, .max_h2c = 4096, .timeout_ms = 500, .cntlid = 7 };
+    const peer = net.Stream{ .fd = pair[1], .deadline = net.until(500) };
+    defer host.stream().close();
+    defer peer.close();
+    var bad = Header.transfer(.c2h, 0, 0, 0xfffffffc, 4, wire.last | wire.success);
+    try bad.send(peer, 0, "evil");
+    var dst: [4]u8 = @splat(22);
+    var req = Request.init(2, 1, &dst, &.{}, false);
+    try t.expectError(error.DataRange, host.run(&req, peer.deadline));
+    try t.expect(std.mem.allEqual(u8, &dst, 22));
+    _ = c.shutdown(pair[0], c.SHUT.WR);
+    try t.expectEqual(wire.Kind.cmd, (try Header.receive(peer)).kind());
+    var term: [24]u8 = undefined;
+    try peer.receive(&term);
+    try t.expectEqualSlices(u8, &.{ 2, 0, 24, 0, 24, 0, 0, 0, 4, 0 }, term[0..10]);
+}

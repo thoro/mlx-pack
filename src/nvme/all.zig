@@ -353,3 +353,72 @@ test "IC negotiation rejects invalid MAXH2CDATA and RDY is deadline bounded" {
     defer stuck.stop();
     try t.expectError(error.Timeout, ctrl.Controller.open(stuck.path(), options));
 }
+
+test "a whole batch survives losing a queue with multiple reads outstanding" {
+    var backing: [16 * 4096]u8 = undefined;
+    var rng = std.Random.DefaultPrng.init(432);
+    rng.random().bytes(&backing);
+    // The target waits for command two before dropping the first data PDU.
+    const a = try Target.start(t.allocator, &backing, .{ .queues = 1, .reverse_pair = true });
+    defer a.stop();
+    const b = try Target.start(t.allocator, &backing, .{ .queues = 2 });
+    defer b.stop();
+    var source = Source{ .list = &.{ a.path(), b.path() } };
+    var opt = options;
+    opt.depth = 4;
+    var pool = try Pool.open(t.allocator, source.paths(), opt);
+    defer pool.deinit();
+    a.drop_reads.store(1, .release);
+    var out: [backing.len]u8 = undefined;
+    var ranges: [16]block.Range = undefined;
+    for (&ranges, 0..) |*range, i| {
+        range.* = .{ .dst = out[i * 4096 ..][0..4096], .off = i * 4096 };
+    }
+    try pool.device().readBatch(&ranges);
+    for (ranges) |r| try t.expect(r.status == null);
+    try t.expectEqualSlices(u8, &backing, &out);
+    try t.expectEqual(2, source.calls);
+    try t.expectEqual(16, b.reads.load(.acquire));
+}
+
+test "parallel R2T writes and flushes share one connection without interleaving PDUs" {
+    const Writer = struct {
+        device: block.BlockDev,
+        off: usize,
+        bytes: []const u8,
+        ok: bool = false,
+        fn run(self: *@This()) void {
+            self.device.writeAt(self.bytes, self.off) catch return;
+            self.device.flush() catch return;
+            self.ok = true;
+        }
+    };
+    const size = 128 * 1024;
+    const backing = try t.allocator.alloc(u8, 8 * size);
+    defer t.allocator.free(backing);
+    const input = try t.allocator.alloc(u8, backing.len);
+    defer t.allocator.free(input);
+    var rng = std.Random.DefaultPrng.init(1234);
+    rng.random().bytes(input);
+    const target = try Target.start(t.allocator, backing, .{ .queues = 1, .r2t_chunk = 32768, .max_h2c = 4096 });
+    defer target.stop();
+    var source = Source{ .list = &.{target.path()} };
+    var pool = try Pool.open(t.allocator, source.paths(), options);
+    defer pool.deinit();
+    var writers: [8]Writer = undefined;
+    var threads: [8]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&writers, &threads, 0..) |*writer, *thread, i| {
+            writer.* = .{ .device = pool.device(), .bytes = input[i * size ..][0..size], .off = i * size };
+            thread.* = try std.Thread.spawn(.{}, Writer.run, .{writer});
+            started += 1;
+        }
+    }
+    for (writers) |writer| try t.expect(writer.ok);
+    try t.expectEqual(8, target.flushes.load(.acquire));
+    try t.expectEqual(32, target.r2ts.load(.acquire));
+    try t.expectEqual(256, target.h2c_pdus.load(.acquire));
+    try t.expectEqualSlices(u8, input, backing);
+}
