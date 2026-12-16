@@ -200,3 +200,156 @@ test "one queue actually pipelines two commands and accepts reversed completion 
     try t.expectEqualSlices(u8, &backing, &data);
     try t.expectEqual(1, target.ios.load(.acquire));
 }
+
+test "512-byte LBAs, configured cap, bounds, write protection and independent range results" {
+    var backing: [16384]u8 = @splat(35);
+    const target = try Target.start(t.allocator, &backing, .{ .lba_shift = 9, .mdts = 0, .ana = false, .inline_bytes = 0 });
+    defer target.stop();
+    var opt = options;
+    opt.max_bytes = 2600;
+    opt.kato_ms = 0;
+    var source = Source{ .list = &.{target.path()} };
+    var pool = try Pool.open(t.allocator, source.paths(), opt);
+    defer pool.deinit();
+    const d = pool.device();
+    try t.expectEqual(512, d.lba_bytes);
+    try d.writeAt(&.{}, backing.len);
+    try d.readAt(&.{}, backing.len);
+    try d.readBatch(&.{});
+    var out: [8192]u8 = @splat(0);
+    try t.expectError(error.Unaligned, d.writeAt(&out, 1));
+    try t.expectError(error.OutOfRange, d.readAt(&out, 0xfffffffffffffe00));
+    var ranges = [_]block.Range{
+        .{ .off = 1024, .dst = out[0..6144], .status = error.Io },
+        .{ .off = 0, .dst = out[6144..6145] },
+        .{ .off = 16384, .dst = out[6656..7168] },
+        .{ .off = 15360, .dst = out[7168..] },
+    };
+    try t.expectError(error.Io, d.readBatch(&ranges));
+    try t.expect(ranges[0].status == null and ranges[3].status == null);
+    try t.expectEqual(error.Unaligned, ranges[1].status.?);
+    try t.expectEqual(error.OutOfRange, ranges[2].status.?);
+    try t.expect(std.mem.allEqual(u8, out[0..6144], 35));
+    try t.expect(std.mem.allEqual(u8, out[7168..], 35));
+    try t.expectEqual(4, target.reads.load(.acquire));
+    try t.expectEqual(2560, target.largest_read.load(.acquire));
+    try d.writeAt(&out, 0);
+    try t.expectEqual(4, target.writes.load(.acquire));
+    target.read_only.store(true, .release);
+    try t.expectError(error.ReadOnly, d.writeAt(&out, 0));
+    try t.expectEqual(0, target.kato.load(.acquire));
+    try t.expectEqual(0, target.ana_logs.load(.acquire));
+    try t.expectEqual(1, source.calls);
+}
+
+test "a mid-payload drop uses the updated path list and rejects a different geometry" {
+    var a: [32768]u8 = @splat(4);
+    var b: [32768]u8 = @splat(9);
+    const first = try Target.start(t.allocator, &a, .{});
+    defer first.stop();
+    const incompatible = try Target.start(t.allocator, &a, .{ .lba_shift = 9 });
+    defer incompatible.stop();
+    const second = try Target.start(t.allocator, &b, .{ .mdts = 1 });
+    defer second.stop();
+    var source = Source{ .list = &.{first.path()} };
+    var pool = try Pool.open(t.allocator, source.paths(), options);
+    defer pool.deinit();
+    const d = pool.device();
+    source.list = &.{ incompatible.path(), second.path() };
+    var out: [32768]u8 = undefined;
+    try d.readAt(&out, 0);
+    try t.expectEqualSlices(u8, &a, &out);
+    try t.expectEqual(1, source.calls);
+    first.drop_reads.store(1, .release);
+    try d.readAt(&out, 0);
+    try t.expectEqualSlices(u8, &b, &out);
+    try t.expectEqual(2, source.calls);
+    try t.expectEqual(0, incompatible.reads.load(.acquire));
+    try t.expectEqual(4, second.reads.load(.acquire));
+}
+
+test "a second mid-read disconnect returns PathLost without a third attempt" {
+    var backing: [4096]u8 = @splat(9);
+    const target = try Target.start(t.allocator, &backing, .{});
+    defer target.stop();
+    var source = Source{ .list = &.{target.path()} };
+    var pool = try Pool.open(t.allocator, source.paths(), options);
+    defer pool.deinit();
+    var out: [4096]u8 = undefined;
+    target.drop_reads.store(2, .release);
+    try t.expectError(error.PathLost, pool.device().readAt(&out, 0));
+    try t.expectEqual(2, target.reads.load(.acquire));
+    try t.expectEqual(2, source.calls);
+    try pool.device().readAt(&out, 0);
+    try t.expectEqualSlices(u8, &backing, &out);
+}
+
+test "a timed-out read moves to a responsive path and termination does not replay a write" {
+    var backing: [8192]u8 = @splat(7);
+    const a = try Target.start(t.allocator, &backing, .{});
+    defer a.stop();
+    const b = try Target.start(t.allocator, &backing, .{});
+    defer b.stop();
+    var source = Source{ .list = &.{ a.path(), b.path() } };
+    var opt = options;
+    opt.timeout_ms = 100;
+    opt.queues = 1;
+    var pool = try Pool.open(t.allocator, source.paths(), opt);
+    defer pool.deinit();
+    var out: [8192]u8 = undefined;
+    a.slow_ms.store(300, .release);
+    try pool.device().readAt(&out, 0);
+    try t.expectEqual(1, a.reads.load(.acquire));
+    try t.expectEqual(1, b.reads.load(.acquire));
+    try t.expectEqualSlices(u8, &backing, &out);
+    b.term_next.store(true, .release);
+    try t.expectError(error.PathLost, pool.device().writeAt(&out, 0));
+    try t.expectEqual(3, source.calls);
+    try t.expectEqual(0, a.writes.load(.acquire));
+    try t.expectEqual(0, b.writes.load(.acquire));
+}
+
+test "KATO keep-alive and ANA log cause failover then PathLost with no accessible path" {
+    var mem: [8192]u8 = @splat(23);
+    const a = try Target.start(t.allocator, &mem, .{});
+    defer a.stop();
+    const b = try Target.start(t.allocator, &mem, .{});
+    defer b.stop();
+    b.ana_state.store(2, .release); // Non-optimized remains usable.
+    var source = Source{ .list = &.{ a.path(), b.path() } };
+    var opt = options;
+    opt.kato_ms = 80;
+    opt.ana_poll_ms = 10;
+    var pool = try Pool.open(t.allocator, source.paths(), opt);
+    defer pool.deinit();
+    const limit = net.until(1000);
+    while (a.keepalives.load(.acquire) < 2 and net.now() < limit) net.sleep(1);
+    try t.expect(a.keepalives.load(.acquire) >= 2);
+    a.ana_state.store(3, .release);
+    while (!pool.current.?.lost() and net.now() < limit) net.sleep(1);
+    try t.expect(pool.current.?.lost());
+    try t.expect(a.ana_logs.load(.acquire) > 1);
+    var out: [8192]u8 = undefined;
+    try pool.device().readAt(&out, 0);
+    try t.expectEqual(0, a.reads.load(.acquire));
+    try t.expectEqual(1, b.reads.load(.acquire));
+    try t.expectEqualSlices(u8, &mem, &out);
+    b.ana_state.store(4, .release);
+    try t.expectError(error.PathLost, pool.device().readAt(&out, 0));
+    a.ana_state.store(15, .release);
+    try t.expectError(error.PathLost, pool.device().readAt(&out, 0));
+    source.list = &.{};
+    try t.expectError(error.PathLost, pool.device().readAt(&out, 0));
+    a.ana_state.store(1, .release);
+    source.list = &.{a.path()};
+    try pool.device().readAt(&out, 0);
+}
+
+test "IC negotiation rejects invalid MAXH2CDATA and RDY is deadline bounded" {
+    const bad = try Target.start(t.allocator, &.{}, .{ .max_h2c = 4098 });
+    defer bad.stop();
+    try t.expectError(error.Unsupported, ctrl.Controller.open(bad.path(), options));
+    const stuck = try Target.start(t.allocator, &.{}, .{ .ready_after = 5000 });
+    defer stuck.stop();
+    try t.expectError(error.Timeout, ctrl.Controller.open(stuck.path(), options));
+}

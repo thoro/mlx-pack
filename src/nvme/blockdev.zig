@@ -115,13 +115,13 @@ pub fn Pool(comptime dev: type) type {
             }
         }
 
-        fn pass(self: *Self, ranges: []dev.Range, retry: bool) void {
+        fn pass(self: *Self, ranges: []dev.Range, retry: bool) bool {
             const s = self.acquire() catch {
-                if (retry) return;
+                if (retry) return false;
                 for (ranges) |*r| {
                     if (r.status == null and r.dst.len > 0) r.status = error.PathLost;
                 }
-                return;
+                return false;
             };
             defer s.release();
             // The ring bounds scratch memory independently of batch size.
@@ -148,6 +148,7 @@ pub fn Pool(comptime dev: type) type {
                 }
             }
             for (tickets[0..@min(count, tickets.len)]) |*ticket| collect(ticket, ranges);
+            return true;
         }
 
         fn readBatch(ctx: *anyopaque, ranges: []dev.Range) dev.Error!void {
@@ -161,10 +162,9 @@ pub fn Pool(comptime dev: type) type {
                 };
                 work = work or r.dst.len != 0;
             }
-            if (work) {
-                self.pass(ranges, false);
+            if (work and self.pass(ranges, false)) {
                 for (ranges) |r| if (r.status != null and r.status.? == error.PathLost) {
-                    self.pass(ranges, true);
+                    _ = self.pass(ranges, true);
                     break;
                 };
             }

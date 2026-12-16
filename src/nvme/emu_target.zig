@@ -238,7 +238,11 @@ const Client = struct {
             const flags: u8 = if (end != bytes.len) 0 else if (cfg.success) 12 else 4;
             var h = Header.transfer(.c2h, id, 0, @intCast(pos), @intCast(end - pos), flags);
             if (drop) {
-                try h.send(self.s, 0, bytes[pos..end]);
+                // Break the stream inside the data payload, even for one LBA.
+                h.bytes[3] = 24;
+                put(u32, &h.bytes, 4, @intCast(24 + end - pos));
+                try self.s.send(h.bytes[0..24]);
+                try self.s.send(bytes[pos..][0 .. (end - pos) / 2]);
                 return error.Disconnected;
             }
             try h.send(self.s, 0, bytes[pos..end]);
