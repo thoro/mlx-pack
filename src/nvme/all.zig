@@ -6,3 +6,9 @@ test "numeric addresses" {
 test {
     _ = @import("wire.zig");
 }
+test {
+    _ = @import("transport.zig");
+}
+test {
+    _ = @import("controller.zig");
+}
