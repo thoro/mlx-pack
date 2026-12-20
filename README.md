@@ -2,7 +2,7 @@
 
 Read model packs for [mlx-serve](https://github.com/ddalcu/mlx-serve) straight from shared NVMe namespaces over NVMe/TCP. The storage namespace needs no filesystem, kernel initiator or driver. Use the CLI to copy ordinary files or publish a directory for the preload reader on Linux with glibc or arm64 macOS.
 
-**Early release.** It has run against a Linux `nvmet` target, and mlx-serve has loaded models through the preload library on arm64 Linux and on arm64 macOS with the same output as from local files. The amd64 Linux build has only been tested against the repository emulator.
+**Early release.** It has run against a Linux `nvmet` target, and mlx-serve has loaded models through the preload library on arm64 Linux and on arm64 macOS with the same output as from local files. The amd64 Linux build has only been tested against the repository emulator under CPU emulation. Its reconnect tests have not run there.
 
 ## Parts
 
@@ -44,6 +44,8 @@ zig test src/nvme/all.zig -lc
 zig test src/lib/all.zig -lc
 zig build-exe src/nvme/bench.zig -lc -O ReleaseFast   # loopback benchmark against the test target
 ```
+
+On amd64, add `-fllvm` to the `src/lib` tests. Zig's own debug backend rejects the CRC32 instruction there. `src/shim/build.sh` already builds with LLVM.
 
 ## Copy a pack to local disk
 

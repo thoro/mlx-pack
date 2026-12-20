@@ -29,7 +29,7 @@ read -r port <&"${SERVER[0]}"
 export MLX_PACK_CONFIG="$tmp/config" MLX_PACK_LOG="$tmp/log"
 cat > config <<JSON
 {"host":{"slot":5,"name":"reader"},"tree_root":"$tmp/tree",
- "targets":{"lib":{"subnqn":"nqn.2026-01.test:memory","paths":[{"traddr":"127.0.0.1","trsvcid":$port}]}},
+ "local_reserve_gib":1000000,"targets":{"lib":{"subnqn":"nqn.2026-01.test:memory","paths":[{"traddr":"127.0.0.1","trsvcid":$port}]}},
  "packs":{"model":{"target":"lib","cache_dir":"$tmp/cache","placement":[
   {"glob":"local","mode":"local"},{"glob":"empty","mode":"prefer-local"},{"glob":"**","mode":"remote"}]}}}
 JSON
