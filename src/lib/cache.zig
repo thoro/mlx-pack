@@ -52,15 +52,7 @@ pub fn state(c: Cache, file: File, rel: []const u8, verify_bytes: bool) !State {
     if (verify_bytes) {
         const buf = try c.allocator.alloc(u8, 1024 * 1024);
         defer c.allocator.free(buf);
-        var crc = disk.Crc.init();
-        var off: usize = 0;
-        while (off < file.size) {
-            const len = @min(buf.len, file.size - off);
-            if (try local.readPositionalAll(c.io, buf[0..len], off) != len) return .stale;
-            crc.update(buf[0..len]);
-            off += len;
-        }
-        if (crc.final() != file.crc32c) return .stale;
+        if (!try file.matchesChecksum(c.io, local, buf)) return .stale;
     }
     return .cached;
 }
@@ -72,26 +64,20 @@ pub fn ensure(c: Cache, file: File, rel: []const u8) ![]u8 {
     errdefer c.allocator.free(path);
     if (try c.state(file, rel, true) == .cached) return path;
 
+    // A same-length damaged file can still have a matching sidecar. A
+    // failed repair must leave even a metadata-only lookup reporting stale.
+    const side = try c.key(file, rel, true);
+    defer c.allocator.free(side);
+    c.dir.deleteFile(c.io, side) catch |err| if (err != error.FileNotFound) return err;
+
     const opts: Io.Dir.CreateFileAtomicOptions = .{ .replace = true, .make_path = true };
     var tmp = try c.dir.createFileAtomic(c.io, path, opts);
     defer tmp.deinit(c.io);
-    const buf = try c.allocator.alloc(u8, 1024 * 1024);
+    const buf = try c.allocator.alloc(u8, File.buffer_size);
     defer c.allocator.free(buf);
-    var crc = disk.Crc.init();
-    var off: usize = 0;
-    while (off < file.size) {
-        const n = try file.readAt(buf, off);
-        if (n == 0) return error.UnexpectedEof;
-        crc.update(buf[0..n]);
-        try tmp.file.writePositionalAll(c.io, buf[0..n], off);
-        off += n;
-    }
-    if (crc.final() != file.crc32c) return error.ChecksumMismatch;
-    try tmp.file.sync(c.io);
+    try file.copyTo(c.io, tmp.file, buf);
     try tmp.replace(c.io);
 
-    const side = try c.key(file, rel, true);
-    defer c.allocator.free(side);
     var record = try c.dir.createFileAtomic(c.io, side, opts);
     defer record.deinit(c.io);
     try record.file.writePositionalAll(c.io, &metadata(file), 0);
@@ -155,6 +141,9 @@ test "cache checks generation and CRC, avoids duplicate fetches and lists old ge
     var damaged: [777]u8 = @splat(0);
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = &damaged });
     try t.expectEqual(.stale, try c.state(f, rel, true));
+    d.fault = .{ .op = .read };
+    try t.expectError(error.Io, c.ensure(f, rel));
+    try t.expectEqual(.stale, try c.state(f, rel, false));
     const repaired = try c.ensure(f, rel);
     defer t.allocator.free(repaired);
     try t.expectEqualSlices(u8, bytes[0..777], try c.dir.readFile(t.io, path, &damaged));

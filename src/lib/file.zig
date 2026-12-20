@@ -3,6 +3,11 @@ const std = @import("std");
 const disk = @import("format.zig");
 const block = @import("blockdev.zig");
 const File = @This();
+const rate = @import("rate.zig");
+const Sha256 = @import("sha256.zig");
+const Transfer = @import("transfer.zig");
+const source = @import("source.zig");
+pub const buffer_size = Transfer.buffer_size;
 
 dev: block.BlockDev,
 uuid: disk.Uuid,
@@ -11,13 +16,51 @@ offset: u64,
 size: u64,
 crc32c: u32,
 
+/// Compare the payload of a same-sized local file with this record.
+pub fn matchesChecksum(self: File, io: std.Io, local: std.Io.File, buf: []u8) !bool {
+    var crc = disk.Crc.init();
+    var off: u64 = 0;
+    while (off < self.size) {
+        const len = @min(buf.len, self.size - off);
+        if (try local.readPositionalAll(io, buf[0..len], off) != len) return false;
+        crc.update(buf[0..len]);
+        off += len;
+    }
+    return crc.final() == self.crc32c;
+}
+
+/// Compute both checksums of the pinned bytes in one ordered transfer.
+/// Return the actual SHA-256 even on CRC mismatch for verification reports.
+pub fn checksums(self: File, buf: []u8) !struct { sha256: Sha256.Digest, crc_ok: bool } {
+    var sha = Sha256.init();
+    var transfer: Transfer = .{ .dev = self.dev, .offset = self.offset, .length = self.size, .sha256 = &sha };
+    const crc = try transfer.run(buf);
+    return .{ .sha256 = sha.final(), .crc_ok = crc == self.crc32c };
+}
+
+/// Stream to a fresh temporary file, verify and fsync before publication.
+/// Keep the version pinned and supply at least buffer_size bytes of scratch.
+/// The written payload bypasses the page cache, as source reads do.
+pub fn copyTo(self: File, io: std.Io, local: std.Io.File, buf: []u8) !void {
+    try source.uncachedWrites(local);
+    var transfer: Transfer = .{
+        .dev = self.dev,
+        .offset = self.offset,
+        .length = self.size,
+        .cache = .{ .io = io, .file = local },
+    };
+    if (try transfer.run(buf) != self.crc32c) return error.ChecksumMismatch;
+    try local.sync(io);
+    source.dropWritten(local);
+}
+
 /// Read up to dst.len bytes, returning a short count at EOF.
 pub fn readAt(self: File, dst: []u8, off: u64) block.Error!usize {
     const n = @min(dst.len, self.size -| off);
     if (n == 0) return 0;
     const lba = self.dev.lba_bytes;
     if (n % lba == 0 and off % lba == 0) {
-        try self.dev.readAt(dst[0..n], self.offset + off);
+        try rate.readAt(self.dev, dst[0..n], self.offset + off);
     } else {
         var ranges = [_]block.Range{.{ .off = off, .dst = dst[0..n] }};
         self.readBatch(&ranges) catch |err| return ranges[0].status orelse err;
@@ -61,7 +104,7 @@ pub fn readBatch(self: File, ranges: []block.Range) block.Error!void {
             }
         }
         if (count == 0) continue;
-        self.dev.readBatch(ops[0..count]) catch |err| {
+        rate.readBatch(self.dev, ops[0..count]) catch |err| {
             failed = true;
             if (err != error.Io) for (ops[0..count]) |*op| {
                 op.status = err;

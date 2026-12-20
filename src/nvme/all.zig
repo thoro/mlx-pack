@@ -35,6 +35,126 @@ test "admin Connect, readiness polling, identify and queue negotiation" {
     try t.expectEqual(1, target.keepalives.load(.acquire));
 }
 
+test "nvmet reports MAXCMD as a count and may grant more queues than requested" {
+    const target = try Target.start(t.allocator, &.{}, .{ .mqes = 15, .queues = 4 });
+    defer target.stop();
+    const c = try ctrl.Controller.open(target.path(), options);
+    defer c.close();
+    try t.expectEqual(16, (try c.info()).maxcmd);
+    try t.expectEqual(2, try c.setQueues(2));
+}
+
+test "nvmet rejects Keep Alive when a normal controller has KATO zero" {
+    const target = try Target.start(t.allocator, &.{}, .{});
+    defer target.stop();
+    var opt = options;
+    opt.kato_ms = 0;
+    const c = try ctrl.Controller.open(target.path(), opt);
+    defer c.close();
+    try t.expectError(error.CommandFailed, c.keepAlive());
+    const disc = try ctrl.Controller.open(.{ .address = "127.0.0.1", .port = target.port, .subnqn = discovery.nqn }, opt);
+    defer disc.close();
+    try disc.keepAlive();
+}
+
+test "active list never submits either reserved starting identifier" {
+    const target = try Target.start(t.allocator, &.{}, .{ .nsid = 0xfffffffe });
+    defer target.stop();
+    const c = try ctrl.Controller.open(target.path(), options);
+    defer c.close();
+    var ids: [1024]u32 = undefined;
+    try t.expectEqualSlices(u32, &.{0xfffffffe}, try c.active(0xfffffffd, &ids));
+    try t.expectError(error.InvalidOptions, c.active(0xfffffffe, &ids));
+    try t.expectError(error.InvalidOptions, c.active(0xffffffff, &ids));
+}
+
+test "Connect rejects a zero host ID before dialing" {
+    var opt = options;
+    opt.host_id = @splat(0);
+    try t.expectError(error.InvalidOptions, ctrl.Controller.open(.{ .address = "invalid", .subnqn = "nqn.2026-01.test:memory" }, opt));
+}
+
+test "Connect status 0x182 means invalid parameter while an I/O command reports read-only" {
+    const target = try Target.start(t.allocator, &.{}, .{});
+    defer target.stop();
+    const tcp = @import("transport.zig");
+    try t.expectError(error.CommandFailed, tcp.Connection.open(target.path(), options, 0, 31, 7));
+    try t.expectError(error.ReadOnly, (tcp.Completion{ .status = 0x182 }).check());
+}
+
+test "Connect allows controller ID zero but rejects reserved IDs" {
+    const target = try Target.start(t.allocator, &.{}, .{ .admin_cntlid = 0, .identify_cntlid = 0 });
+    defer target.stop();
+    const c = try ctrl.Controller.open(target.path(), options);
+    defer c.close();
+    _ = try c.info();
+    const bad = try Target.start(t.allocator, &.{}, .{ .admin_cntlid = 0xfff0 });
+    defer bad.stop();
+    try t.expectError(error.Protocol, ctrl.Controller.open(bad.path(), options));
+}
+
+test "Identify must echo the Connect controller ID" {
+    const target = try Target.start(t.allocator, &.{}, .{ .identify_cntlid = 7 });
+    defer target.stop();
+    const c = try ctrl.Controller.open(target.path(), options);
+    defer c.close();
+    try t.expectError(error.Protocol, c.info());
+}
+
+test "I/O Connect must echo the admin controller ID" {
+    const target = try Target.start(t.allocator, &.{}, .{ .io_cntlid = 7 });
+    defer target.stop();
+    const c = try ctrl.Controller.open(target.path(), options);
+    defer c.close();
+    _ = try c.setQueues(1);
+    try t.expectError(error.Protocol, @import("transport.zig").Connection.open(target.path(), options, 1, 3, c.conn.cntlid));
+}
+
+test "Identify rejects unusable I/O controller capabilities" {
+    for ([_]@import("emu_target.zig").Config{ .{ .iorcsz = 0 }, .{ .ioccsz = 3 }, .{ .kas = 0 } }) |cfg| {
+        const target = try Target.start(t.allocator, &.{}, cfg);
+        defer target.stop();
+        const c = try ctrl.Controller.open(target.path(), options);
+        defer c.close();
+        try t.expectError(error.Unsupported, c.info());
+    }
+}
+
+test "SQ flow control requires a response capsule for the queue head" {
+    const target = try Target.start(t.allocator, &.{}, .{});
+    defer target.stop();
+    const c = try ctrl.Controller.open(target.path(), options);
+    defer c.close();
+    _ = try c.info();
+    try t.expectEqual(0, target.data_successes.load(.acquire));
+}
+
+test "SQ flow control stops admin commands after 31 omitted head updates" {
+    const target = try Target.start(t.allocator, &.{}, .{ .omit_admin_head = true });
+    defer target.stop();
+    const c = try ctrl.Controller.open(target.path(), options);
+    defer c.close();
+    for (0..31) |_| _ = try c.info();
+    try t.expectError(error.Sequence, c.info());
+    try t.expectEqual(31, target.data_successes.load(.acquire));
+}
+
+test "SQ flow control rejects an unsolicited disable or impossible Connect head" {
+    for ([_]u16{ 0xffff, 32 }) |sqhd| {
+        const target = try Target.start(t.allocator, &.{}, .{ .connect_sqhd = sqhd });
+        defer target.stop();
+        try t.expectError(error.Protocol, ctrl.Controller.open(target.path(), options));
+    }
+}
+
+test "discovery enables an admin-only controller with zero I/O entry sizes" {
+    const target = try Target.start(t.allocator, &.{}, .{ .records = 0 });
+    defer target.stop();
+    const list = try discovery.discover(t.allocator, "127.0.0.1", target.port, options);
+    defer list.deinit();
+    try t.expectEqual(0, list.entries.len);
+}
+
 test "discovery retries changed generation and parses every page" {
     const target = try Target.start(t.allocator, &.{}, .{});
     defer target.stop();
@@ -57,12 +177,31 @@ test "discovery retries changed generation and parses every page" {
     }
 }
 
+test "discovery honors Restart Discovery mid-log and bounds retries" {
+    const target = try Target.start(t.allocator, &.{}, .{ .records = 5 });
+    defer target.stop();
+    target.discovery_restarts.store(1, .release);
+    const list = try discovery.discover(t.allocator, "127.0.0.1", target.port, options);
+    defer list.deinit();
+    try t.expectEqual(2, list.generation);
+    for (list.entries) |entry| try t.expectEqualStrings("nqn.2026-01.test:memory.2", entry.subnqn);
+    target.discovery_restarts.store(5, .release);
+    try t.expectError(error.UnstableLog, discovery.discover(t.allocator, "127.0.0.1", target.port, options));
+    try t.expectEqual(1, target.discovery_restarts.load(.acquire));
+}
+
 const block = @import("contract.zig");
 const nvme = @import("blockdev.zig");
 const Pool = nvme.Pool(block);
 const Source = struct {
     list: []const ctrl.Path,
     calls: usize = 0,
+    replayed: usize = 0,
+
+    fn countRetry(ctx: *anyopaque, _: u64, len: usize) void {
+        const self: *Source = @ptrCast(@alignCast(ctx));
+        self.replayed += len;
+    }
 
     fn current(ctx: *anyopaque) []const ctrl.Path {
         const self: *Source = @ptrCast(@alignCast(ctx));
@@ -74,6 +213,44 @@ const Source = struct {
         return .{ .ctx = self, .current = current };
     }
 };
+
+test "disabling SQ flow control allows SUCCESS or a separate response" {
+    for ([_]bool{ true, false }) |success| {
+        var mem: [4096]u8 = @splat(21);
+        const target = try Target.start(t.allocator, &mem, .{ .success = success, .c2h_chunk = 512 });
+        defer target.stop();
+        var source = Source{ .list = &.{target.path()} };
+        var opt = options;
+        opt.disable_sqflow = true;
+        var pool = try Pool.open(t.allocator, source.paths(), opt);
+        defer pool.deinit();
+        const before = target.data_successes.load(.acquire);
+        var dst: [4096]u8 = undefined;
+        try pool.device().readAt(&dst, 0);
+        try t.expectEqualSlices(u8, &mem, &dst);
+        try t.expectEqual(before + @as(u32, @intFromBool(success)), target.data_successes.load(.acquire));
+    }
+}
+
+test "SUCCESS alone cannot release an SQ slot while flow control is enabled" {
+    var mem: [4096]u8 = @splat(21);
+    const first = try Target.start(t.allocator, &mem, .{ .omit_io_head = true });
+    defer first.stop();
+    const other = try Target.start(t.allocator, &mem, .{});
+    defer other.stop();
+    var source = Source{ .list = &.{ first.path(), other.path() } };
+    var opt = options;
+    opt.queues = 1;
+    opt.depth = 1;
+    var pool = try Pool.open(t.allocator, source.paths(), opt);
+    defer pool.deinit();
+    var dst: [4096]u8 = undefined;
+    try pool.device().readAt(&dst, 0);
+    // No other command can supply a head update. Recover on the other path.
+    try pool.device().readAt(&dst, 0);
+    try t.expectEqual(1, first.reads.load(.acquire));
+    try t.expectEqual(1, other.reads.load(.acquire));
+}
 
 test "BlockDev inline write, R2T windows, multi-PDU reads and flush" {
     var mem: [65536]u8 = @splat(0);
@@ -95,6 +272,28 @@ test "BlockDev inline write, R2T windows, multi-PDU reads and flush" {
     try t.expectEqualSlices(u8, &mem, &data);
     try d.flush();
     try t.expectEqual(1, target.flushes.load(.acquire));
+}
+
+test "unlimited MDTS still respects the nvmet TCP command limit" {
+    const bytes = 4 * 1024 * 1024 + 4096;
+    const mem = try t.allocator.alloc(u8, bytes);
+    defer t.allocator.free(mem);
+    const data = try t.allocator.alloc(u8, bytes);
+    defer t.allocator.free(data);
+    const target = try Target.start(t.allocator, mem, .{ .mdts = 0, .max_h2c = 4 * 1024 * 1024 });
+    defer target.stop();
+    var source = Source{ .list = &.{target.path()} };
+    var opt = options;
+    opt.max_bytes = bytes;
+    var pool = try Pool.open(t.allocator, source.paths(), opt);
+    defer pool.deinit();
+    @memset(data, 23);
+    try pool.device().writeAt(data, 0);
+    @memset(data, 0);
+    try pool.device().readAt(data, 0);
+    try t.expect(std.mem.allEqual(u8, data, 23));
+    try t.expectEqual(2, target.writes.load(.acquire));
+    try t.expectEqual(2, target.reads.load(.acquire));
 }
 
 // Use libc's optimized comparison even in the default Debug test root.
@@ -276,12 +475,14 @@ test "a second mid-read disconnect returns PathLost without a third attempt" {
     var pool = try Pool.open(t.allocator, source.paths(), options);
     defer pool.deinit();
     var out: [4096]u8 = undefined;
+    pool.before_read_retry = Source.countRetry;
     target.drop_reads.store(2, .release);
     try t.expectError(error.PathLost, pool.device().readAt(&out, 0));
     try t.expectEqual(2, target.reads.load(.acquire));
     try t.expectEqual(2, source.calls);
     try pool.device().readAt(&out, 0);
     try t.expectEqualSlices(u8, &backing, &out);
+    try t.expectEqual(out.len, source.replayed);
 }
 
 test "a timed-out read moves to a responsive path and termination does not replay a write" {
@@ -307,6 +508,70 @@ test "a timed-out read moves to a responsive path and termination does not repla
     try t.expectEqual(3, source.calls);
     try t.expectEqual(0, a.writes.load(.acquire));
     try t.expectEqual(0, b.writes.load(.acquire));
+}
+
+test "keep-alive runs while the first I/O Connect is pending" {
+    var mem: [4096]u8 = @splat(21);
+    const target = try Target.start(t.allocator, &mem, .{ .slow_io_connect = true });
+    defer target.stop();
+    var source = Source{ .list = &.{target.path()} };
+    var opt = options;
+    opt.kato_ms = 1000;
+    var pool = try Pool.open(t.allocator, source.paths(), opt);
+    defer pool.deinit();
+    try t.expect(target.keepalives.load(.acquire) != 0);
+    var dst: [4096]u8 = undefined;
+    try pool.device().readAt(&dst, 0);
+    try t.expectEqualSlices(u8, &mem, &dst);
+}
+
+test "ANA can read group 128 beyond the first 4096 bytes" {
+    const target = try Target.start(t.allocator, &.{}, .{ .all_ana_groups = true });
+    defer target.stop();
+    const c = try ctrl.Controller.open(target.path(), options);
+    defer c.close();
+    try c.checkAna(128);
+    try t.expectEqual(2, target.ana_logs.load(.acquire));
+    target.ana_state.store(4, .release);
+    try t.expectError(error.Inaccessible, c.checkAna(128));
+}
+
+test "idle controller closure invalidates every queue before the next read" {
+    var mem: [4096]u8 = @splat(21);
+    const other = try Target.start(t.allocator, &mem, .{});
+    defer other.stop();
+    var source = Source{ .list = &.{} };
+    var pool = blk: {
+        const first = try Target.start(t.allocator, &mem, .{});
+        defer first.stop();
+        source.list = &.{first.path()};
+        var opt = options;
+        opt.ana_poll_ms = 0;
+        opt.kato_ms = 0;
+        break :blk try Pool.open(t.allocator, source.paths(), opt);
+    };
+    defer pool.deinit();
+    source.list = &.{other.path()};
+    const deadline = net.until(1000);
+    while (!pool.current.?.lost() and net.now() < deadline) net.sleep(1);
+    try t.expect(pool.current.?.lost());
+    var dst: [4096]u8 = undefined;
+    try pool.device().readAt(&dst, 0);
+    try t.expectEqual(1, other.reads.load(.acquire));
+}
+
+test "ANA polls follow state changes without accumulating undelivered notices" {
+    const target = try Target.start(t.allocator, &.{}, .{});
+    defer target.stop();
+    const c = try ctrl.Controller.open(target.path(), options);
+    defer c.close();
+    for ([_]u8{ 2, 1, 2, 1 }) |state| {
+        target.ana_state.store(state, .release);
+        try c.checkAna(7);
+    }
+    target.ana_state.store(3, .release);
+    try t.expectError(error.Inaccessible, c.checkAna(7));
+    try t.expectEqual(1, target.ana_notices.load(.acquire));
 }
 
 test "KATO keep-alive and ANA log cause failover then PathLost with no accessible path" {
@@ -343,6 +608,21 @@ test "KATO keep-alive and ANA log cause failover then PathLost with no accessibl
     a.ana_state.store(1, .release);
     source.list = &.{a.path()};
     try pool.device().readAt(&out, 0);
+}
+
+test "CAP.TO one grants one 500 ms interval" {
+    const late = try Target.start(t.allocator, &.{}, .{ .cap_to = 1, .ready_delay_ms = 650 });
+    defer late.stop();
+    try t.expectError(error.Timeout, ctrl.Controller.open(late.path(), options));
+}
+
+test "unrequested IC digests identify the invalid digest field in H2CTermReq" {
+    const target = try Target.start(t.allocator, &.{}, .{ .digests = 3 });
+    defer target.stop();
+    try t.expectError(error.Unsupported, ctrl.Controller.open(target.path(), options));
+    const deadline = net.until(1000);
+    while (target.host_term.load(.acquire) == 0 and net.now() < deadline) net.sleep(1);
+    try t.expectEqual((11 << 16) | 1, target.host_term.load(.acquire));
 }
 
 test "IC negotiation rejects invalid MAXH2CDATA and RDY is deadline bounded" {
@@ -421,4 +701,176 @@ test "parallel R2T writes and flushes share one connection without interleaving 
     try t.expectEqual(32, target.r2ts.load(.acquire));
     try t.expectEqual(256, target.h2c_pdus.load(.acquire));
     try t.expectEqualSlices(u8, input, backing);
+}
+
+test "a timed command waits for queue credit before send and records actual receiver completion" {
+    const io = @import("queue.zig");
+    var backing: [4096]u8 = @splat(1);
+    const target = try Target.start(t.allocator, &backing, .{ .mqes = 1, .queues = 2 });
+    defer target.stop();
+    const s = try io.Session.open(t.allocator, target.path(), options);
+    defer s.release();
+    target.slow_ms.store(80, .release);
+    var tickets: [2]io.Ticket = undefined;
+    var times: [2]io.Timing = undefined;
+    var data: [2][4096]u8 = undefined;
+    const start = net.now();
+    for (&tickets, &times, &data) |*ticket, *time, *dst| s.issueOn(1, ticket, 0, 0, dst, &.{}, time);
+    for (&tickets) |*ticket| try t.expectEqual(null, ticket.wait());
+    try t.expectEqual(0, times[0].credit_wait_ns);
+    try t.expect(times[1].credit_wait_ns > 0);
+    try t.expect(times[0].sent >= start);
+    try t.expect(times[0].completed <= times[1].sent);
+    try t.expect(times[1].completed > times[1].sent);
+    try t.expect(times[1].completed <= net.now());
+    try t.expectEqual(2, target.queues_used.load(.acquire));
+    const calls = s.ioCalls();
+    try t.expectEqual(2, calls.sends);
+    try t.expect(calls.receives >= 6);
+}
+
+test "the usable window respects MAXCMD and MQES independently up to depth 1024" {
+    const io = @import("queue.zig");
+    var backing: [4096]u8 = @splat(1);
+    var opt = options;
+    opt.queues = 1;
+    opt.depth = 1024;
+    for ([_]u16{ 0, 24, 1024 }, [_]u16{ 1024, 1024, 63 }, [_]u16{ 1024, 24, 63 }) |maxcmd, mqes, expected| {
+        const target = try Target.start(t.allocator, &backing, .{ .maxcmd = maxcmd, .mqes = mqes });
+        defer target.stop();
+        const s = try io.Session.open(t.allocator, target.path(), opt);
+        defer s.release();
+        try t.expectEqual(expected, s.depth);
+        try t.expectEqual(expected, s.queues[0].slots.len);
+    }
+}
+
+test "the validator reads only its candidate and rejection skips that path before replay" {
+    const Provider = struct {
+        list: []const ctrl.Path,
+        pool: ?*Pool = null,
+        checks: usize = 0,
+        fn paths(ctx: *anyopaque) []const ctrl.Path {
+            return @as(*@This(), @ptrCast(@alignCast(ctx))).list;
+        }
+        fn check(ctx: *anyopaque, _: ctrl.Path, ns: ctrl.Namespace, d: block.BlockDev) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.pool) |p| try t.expect(p.checkout() == null);
+            self.checks += 1;
+            var header: [4096]u8 = undefined;
+            try d.readAt(&header, 0);
+            if (ns.identity.uuid[0] != header[0] or header[0] != 3) return error.WrongDevice;
+        }
+    };
+    var good: [8192]u8 = @splat(3);
+    var bad: [8192]u8 = @splat(8);
+    const first = try Target.start(t.allocator, &good, .{ .uuid = @splat(3) });
+    defer first.stop();
+    const wrong = try Target.start(t.allocator, &bad, .{ .uuid = @splat(8) });
+    defer wrong.stop();
+    const last = try Target.start(t.allocator, &good, .{ .uuid = @splat(3) });
+    defer last.stop();
+    var provider = Provider{ .list = &.{ first.path(), wrong.path(), last.path() } };
+    var pool = try Pool.openValidated(t.allocator, .{ .ctx = &provider, .current = Provider.paths }, options, Provider.check);
+    defer pool.deinit();
+    provider.pool = &pool;
+    first.drop_reads.store(1, .release);
+    var dst: [4096]u8 = undefined;
+    try pool.device().readAt(&dst, 4096);
+    try t.expectEqualSlices(u8, good[4096..], &dst);
+    try t.expectEqual(3, provider.checks);
+    try t.expectEqual(1, wrong.reads.load(.acquire));
+    try t.expectEqual(2, last.reads.load(.acquire));
+}
+
+test "targets without namespace descriptors can still supply fixed Identify fields" {
+    var mem: [4096]u8 = @splat(0);
+    const target = try Target.start(t.allocator, &mem, .{ .descriptors = false });
+    defer target.stop();
+    const c = try ctrl.Controller.open(target.path(), options);
+    defer c.close();
+    try t.expectEqualDeep(ctrl.Identity{}, (try c.namespace(1)).identity);
+}
+
+test "a planned replacement keeps the old queues available through validation and the last borrower" {
+    const Provider = struct {
+        path: ctrl.Path,
+        pool: ?*Pool = null,
+        old: ?*tcp.Session = null,
+        released: usize = 0,
+        const tcp = @import("queue.zig");
+
+        fn paths(ctx: *anyopaque) []const ctrl.Path {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return (&self.path)[0..1];
+        }
+        fn release(ctx: *anyopaque, _: []const ctrl.Path) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.released += 1;
+        }
+        fn check(ctx: *anyopaque, _: ctrl.Path, ns: ctrl.Namespace, _: block.BlockDev) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.pool) |p| {
+                const live = p.checkout().?;
+                defer live.release();
+                try t.expect(live == self.old);
+            }
+            if (ns.identity.uuid[0] != 1) return error.WrongDevice;
+        }
+    };
+    var data: [4096]u8 = @splat(1);
+    const first = try Target.start(t.allocator, &data, .{ .uuid = @splat(1) });
+    defer first.stop();
+    const wrong = try Target.start(t.allocator, &data, .{ .uuid = @splat(2) });
+    defer wrong.stop();
+    const next = try Target.start(t.allocator, &data, .{ .uuid = @splat(1), .nsid = 7 });
+    defer next.stop();
+    var provider = Provider{ .path = first.path() };
+    var pool = try Pool.openValidated(t.allocator, .{
+        .ctx = &provider,
+        .current = Provider.paths,
+        .release = Provider.release,
+    }, options, Provider.check);
+    defer pool.deinit();
+    provider.pool = &pool;
+    const old = pool.checkout().?;
+    defer old.release();
+    provider.old = old;
+    provider.path = wrong.path();
+    try t.expectError(error.PathLost, pool.move());
+    const still = pool.checkout().?;
+    try t.expect(still == old);
+    still.release();
+    provider.path = next.path();
+    pool.opt.nsid = 7;
+    try pool.move();
+    try t.expectEqual(3, provider.released);
+    const live = pool.checkout().?;
+    defer live.release();
+    try t.expect(live != old);
+    try t.expectEqual(7, live.ns.nsid);
+    var dst: [4096]u8 = undefined;
+    try Pool.direct(old).readAt(&dst, 0);
+    try t.expectEqualSlices(u8, &data, &dst);
+    try t.expectEqual(1, first.reads.load(.acquire));
+}
+
+test "expired writer send budget blocks inline and split writes even with an idle queue" {
+    var backing: [16384]u8 = @splat(1);
+    const target = try Target.start(t.allocator, &backing, .{});
+    defer target.stop();
+    var source = Source{ .list = &.{target.path()} };
+    var opt = options;
+    opt.max_bytes = 4096;
+    var pool = try Pool.open(t.allocator, source.paths(), opt);
+    defer pool.deinit();
+    pool.write_timeout_ms = 0;
+    const bytes: [16384]u8 = @splat(2);
+    try t.expectError(error.Timeout, pool.device().writeAt(&bytes, 0));
+    const s = pool.checkout().?;
+    defer s.release();
+    var ticket: @import("queue.zig").Ticket = undefined;
+    s.issueWrite(&ticket, 0, bytes[0..4096], 0);
+    try t.expect(ticket.wait().? == error.PathLost);
+    try t.expectEqual(0, target.writes.load(.acquire));
 }

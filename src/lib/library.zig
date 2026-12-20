@@ -12,7 +12,7 @@ pub const File = @import("file.zig");
 const Library = @This();
 const BlockDev = block.BlockDev;
 const Lease = lease.Lease;
-const chunk_size = 1024 * 1024;
+const Transfer = @import("transfer.zig");
 
 allocator: Allocator,
 arena: std.heap.ArenaAllocator,
@@ -25,22 +25,24 @@ pub const FormatOptions = struct {
     uuid: ?disk.Uuid = null,
 };
 
-pub const Writer = struct { host: lease.Host, clock: lease.Clock };
-
-pub const Source = struct {
-    path: []const u8,
-    content: union(enum) {
-        bytes: []const u8,
-        local: struct { dir: Io.Dir, io: Io, size: u64 },
-    },
-
-    fn size(s: Source) u64 {
-        return switch (s.content) {
-            .bytes => |b| b.len,
-            .local => |f| f.size,
-        };
-    }
+pub const Writer = struct {
+    host: lease.Host,
+    clock: lease.Clock,
+    /// Upload only if no sealed version has this name under the lease.
+    create_only: bool = false,
+    progress: ?Progress = null,
+    // Called for each obsolete version with the first protecting slot, if any.
+    // Borrowed values expire on return. Publication can still fail afterwards.
+    collection: ?struct {
+        ctx: *anyopaque,
+        visit: *const fn (*anyopaque, disk.Pack, ?*const lease.Slot) anyerror!void,
+    } = null,
 };
+
+pub const Progress = Transfer.Progress;
+
+pub const Source = @import("source.zig");
+const Sha256 = @import("sha256.zig");
 
 pub const Collection = struct {
     versions: usize = 0,
@@ -67,6 +69,8 @@ pub fn format(io: Io, dev: BlockDev, opts: FormatOptions) !void {
         .lba_bytes = dev.lba_bytes,
     };
     try h.validate(dev);
+    // New libraries need at least one full file allocation after both tables.
+    if (dev.capacity_bytes - h.dataOffset() < disk.alignment) return error.InvalidGeometry;
     const zero: disk.Page = @splat(0);
     for (0..3 + disk.host_count) |i| try dev.writeAt(&zero, i * disk.page);
     try dev.flush();
@@ -83,11 +87,17 @@ fn writeSnapshot(dev: BlockDev, h: *disk.Header, table: *const disk.Table, buf: 
     @memset(buf, 0);
     try table.encode(buf[0..h.used]);
     h.table_crc = disk.Crc.hash(buf[0..h.used]);
-    if (guard) |l| try l.renew();
-    try dev.writeAt(buf, h.tableOffset());
+    // The send deadline covers an entire writeAt. Recheck the lease for
+    // each default-sized chunk, then flush the complete inactive table once.
+    var chunks = std.mem.window(u8, buf, disk.default_table_bytes, disk.default_table_bytes);
+    var pos = h.tableOffset();
+    while (chunks.next()) |chunk| {
+        if (guard) |l| try l.write(chunk, pos) else try dev.writeAt(chunk, pos);
+        pos += chunk.len;
+    }
     try dev.flush();
-    if (guard) |l| try l.renew();
-    try dev.writeAt(&h.encode(), @as(u64, h.active) * disk.page);
+    const off = @as(u64, h.active) * disk.page;
+    if (guard) |l| try l.write(&h.encode(), off) else try dev.writeAt(&h.encode(), off);
     try dev.flush();
 }
 
@@ -143,14 +153,15 @@ fn latest(self: *const Library) !Library {
 
 // A path migration must not cause even a host slot write on a different
 // library. Writers still reload the full table after winning the lease.
-fn checkNamespace(self: *const Library) !void {
+fn checkNamespace(self: *const Library) !u64 {
     const h = (try headers(self.dev))[0] orelse return error.NoValidSuperblock;
     if (!std.mem.eql(u8, &h.uuid, &self.header.uuid) or h.generation < self.header.generation)
         return error.LibraryChanged;
+    return h.generation;
 }
 
 fn acquire(self: *const Library, writer: Writer) !Lease {
-    try self.checkNamespace();
+    _ = try self.checkNamespace();
     return Lease.acquire(self.allocator, self.dev, writer.host, writer.clock);
 }
 
@@ -189,8 +200,12 @@ pub fn stat(self: *const Library, name: []const u8, path: []const u8) !disk.File
 
 /// Obtain a value handle. Pin its ref with heartbeat before doing remote reads.
 pub fn openFile(self: *const Library, name: []const u8, path: []const u8) !File {
-    const f = try self.stat(name, path);
-    return .{ .dev = self.dev, .uuid = self.header.uuid, .ref = (try self.lookup(name)).ref, .size = f.length, .offset = f.offset, .crc32c = f.crc32c };
+    return self.fileHandle((try self.lookup(name)).ref, try self.stat(name, path));
+}
+
+/// Make a handle from a record and its enclosing version in this snapshot.
+pub fn fileHandle(self: *const Library, ref: disk.PackRef, f: disk.File) File {
+    return .{ .dev = self.dev, .uuid = self.header.uuid, .ref = ref, .size = f.length, .offset = f.offset, .crc32c = f.crc32c };
 }
 
 /// Check a handle against a freshly opened namespace before resuming I/O there.
@@ -206,10 +221,39 @@ pub fn revalidate(self: *const Library, file: File) !void {
 /// Update only this host's slot. Newly acquired pins must still be visible
 /// after registration. Existing live pins may outlast replacement or removal.
 pub fn heartbeat(self: *const Library, host: lease.Host, refs: []const disk.PackRef, clock: lease.Clock) !void {
-    try self.checkNamespace();
+    try self.updatePins(host, refs, clock, null);
+}
+
+/// Re-register the full set provisionally, even across a live lease. Confirm
+/// only versions matching this snapshot and report one result per input ref.
+/// The original snapshot stays valid. All I/O uses the supplied candidate.
+pub fn reassert(self: *const Library, dev: BlockDev, host: lease.Host, refs: []const disk.PackRef, clock: lease.Clock, intact: []bool) !void {
+    std.debug.assert(intact.len == refs.len);
+    var view = self.*;
+    view.dev = dev;
+    try view.updatePins(host, refs, clock, intact);
+}
+
+fn version(self: *const Library, ref: disk.PackRef) ?disk.Pack {
+    for (self.table.packs.items) |p| if (p.ref.eql(ref)) return p;
+    return null;
+}
+
+fn unchanged(self: *const Library, pack: disk.Pack) bool {
+    const expected = self.version(pack.ref) orelse return false;
+    if (!std.mem.eql(u8, pack.name, expected.name) or pack.files.len != expected.files.len) return false;
+    for (pack.files, expected.files) |f, e| {
+        if (!std.mem.eql(u8, f.path, e.path) or f.offset != e.offset or
+            f.length != e.length or f.crc32c != e.crc32c) return false;
+    }
+    return true;
+}
+
+fn updatePins(self: *const Library, host: lease.Host, refs: []const disk.PackRef, clock: lease.Clock, intact: ?[]bool) !void {
+    const generation = try self.checkNamespace();
     const old = try lease.readSlot(self.dev, host.slot);
     const now = clock.now();
-    var continuous = true;
+    var continuous = intact == null;
     for (refs) |ref| if (!old.confirmed or !old.protects(ref, now)) {
         continuous = false;
         break;
@@ -222,15 +266,26 @@ pub fn heartbeat(self: *const Library, host: lease.Host, refs: []const disk.Pack
     errdefer lease.writePins(self.dev, host, if (old.confirmed and old.live(now)) old.pins() else &.{}, now, true) catch {};
     var fresh = try self.latest();
     defer fresh.deinit();
-    for (refs) |ref| {
-        if (old.confirmed and old.protects(ref, now)) continue;
-        for (fresh.table.packs.items) |p| {
-            if (p.state == .sealed and p.ref.eql(ref)) break;
-        } else return error.PackChanged;
+    // Never use an older A/B fallback to resurrect a possibly collected pack.
+    if (fresh.header.generation < generation) return error.LibraryChanged;
+    var keep: [lease.max_pins]disk.PackRef = undefined;
+    var count: usize = 0;
+    for (refs, 0..) |ref, i| {
+        const protected = old.confirmed and old.protects(ref, now);
+        const pack = fresh.version(ref);
+        // A collector may already have scanned an expired slot. Only a
+        // continuously protected pin can survive a tombstone or replacement.
+        const visible = pack != null and (protected or pack.?.state == .sealed);
+        if (intact) |results| {
+            results[i] = visible and self.unchanged(pack.?);
+            if (!results[i]) continue;
+        } else if (!visible) return error.PackChanged;
+        keep[count] = ref;
+        count += 1;
     }
     const end = clock.now();
     if (end -| now > 3 * @as(u64, host.heartbeat_ms)) return error.PinExpired;
-    try lease.writePins(self.dev, host, refs, end, true);
+    try lease.writePins(self.dev, host, keep[0..count], end, true);
 }
 
 fn nextGeneration(self: *const Library) !u64 {
@@ -259,8 +314,7 @@ fn reserve(self: *const Library, bytes: u64, guard: *Lease) !void {
         std.mem.writeInt(u64, buf[24..32], bytes, .little);
         std.mem.writeInt(u32, buf[32..36], disk.Crc.hash(buf[0..32]), .little);
     }
-    try guard.renew();
-    try self.dev.writeAt(&buf, disk.journal_offset);
+    try guard.write(&buf, disk.journal_offset);
     try self.dev.flush();
 }
 
@@ -281,60 +335,56 @@ pub fn availableBytes(self: *const Library) !u64 {
     return bytes -| try self.pending();
 }
 
-fn stream(self: *Library, source: Source, f: *disk.File, buf: []u8, guard: *Lease) !void {
-    var file: ?Io.File = null;
-    if (source.content == .local) {
-        const local = source.content.local;
-        file = try local.dir.openFile(local.io, source.path, .{ .follow_symlinks = false });
+fn stream(self: *Library, source: Source, f: *disk.File, buf: []u8, guard: *Lease, progress: ?Progress) !void {
+    const reader = if (source.content == .local) try source.open() else null;
+    defer if (reader) |r| r.close();
+    var sha = Sha256.init();
+    var transfer: Transfer = .{
+        .dev = self.dev,
+        .offset = f.offset,
+        .length = f.length,
+        .guard = guard,
+        .progress = progress,
+        .sha256 = if (source.expected_sha256 != null) &sha else null,
+        .input = switch (source.content) {
+            .bytes => |b| .{ .bytes = b },
+            .local => .{ .local = reader.? },
+        },
+    };
+    f.crc32c = try transfer.run(buf);
+    if (reader) |r| try r.checkLength();
+    if (source.expected_sha256) |want| {
+        if (!std.mem.eql(u8, &want, &sha.final())) return error.Sha256Mismatch;
     }
-    defer if (file) |fd| fd.close(source.content.local.io);
-    var crc = disk.Crc.init();
-    var off: usize = 0;
-    while (off < f.length) {
-        const n = @min(buf.len, f.length - off);
-        const len = std.mem.alignForward(usize, n, self.dev.lba_bytes);
-        switch (source.content) {
-            .bytes => |b| @memcpy(buf[0..n], b[off..][0..n]),
-            .local => |s| if (try file.?.readPositionalAll(s.io, buf[0..n], off) != n) return error.SourceChanged,
-        }
-        crc.update(buf[0..n]);
-        @memset(buf[n..len], 0);
-        try guard.renew();
-        try self.dev.writeAt(buf[0..len], f.offset + off);
-        off += n;
-    }
-    if (file) |fd| if (try fd.length(source.content.local.io) != f.length) return error.SourceChanged;
-    f.crc32c = crc.final();
 }
 
-fn verifyFiles(self: *const Library, files: []const disk.File, buf: []u8, guard: ?*Lease) !void {
+fn verifyFiles(self: *const Library, files: []const disk.File, buf: []u8, guard: ?*Lease, progress: ?Progress) !void {
     for (files) |f| {
-        var crc = disk.Crc.init();
-        var off: usize = 0;
-        while (off < f.length) {
-            const n = @min(buf.len, f.length - off);
-            if (guard) |l| try l.renew();
-            try self.dev.readAt(buf[0..std.mem.alignForward(usize, n, self.dev.lba_bytes)], f.offset + off);
-            crc.update(buf[0..n]);
-            off += n;
-        }
-        if (crc.final() != f.crc32c) return error.ChecksumMismatch;
+        var transfer: Transfer = .{
+            .dev = self.dev,
+            .offset = f.offset,
+            .length = f.length,
+            .guard = guard,
+            .progress = progress,
+        };
+        if (try transfer.run(buf) != f.crc32c) return error.ChecksumMismatch;
     }
 }
 
 /// Read and checksum every byte of a pinned pack.
 pub fn verify(self: *const Library, name: []const u8) !void {
-    const buf = try self.allocator.alloc(u8, chunk_size);
+    const buf = try self.allocator.alloc(u8, Transfer.buffer_size);
     defer self.allocator.free(buf);
-    try self.verifyFiles(try self.listFiles(name), buf, null);
+    try self.verifyFiles(try self.listFiles(name), buf, null, null);
 }
 
-/// Stream one pack, verify it on the device, then publish. Reusing the name
-/// creates a new version while retaining all older allocations until gc.
+/// Stream one pack, verify it on the device, then publish. A sealed name
+/// returns PackExists in create-only mode. Otherwise retain old blocks until gc.
 pub fn upload(self: *Library, writer: Writer, name: []const u8, sources: []const Source) !disk.PackRef {
     if (!disk.validName(name)) return error.InvalidName;
     var guard = try self.acquire(writer);
     errdefer guard.release() catch {};
+    try guard.start();
     var work = try self.latest();
     defer work.deinit();
     const a = work.arena.allocator();
@@ -343,7 +393,10 @@ pub fn upload(self: *Library, writer: Writer, name: []const u8, sources: []const
     for (work.table.packs.items) |*p| {
         if (std.mem.eql(u8, p.name, name)) {
             id = p.ref.id;
-            if (p.state == .sealed) p.state = .superseded;
+            if (p.state == .sealed) {
+                if (writer.create_only) return error.PackExists;
+                p.state = .superseded;
+            }
         }
     }
     const ref: disk.PackRef = .{ .id = id, .generation = generation };
@@ -351,11 +404,13 @@ pub fn upload(self: *Library, writer: Writer, name: []const u8, sources: []const
     var paths = std.StringHashMap(void).init(self.allocator);
     defer paths.deinit();
     var bytes: u64 = 0;
+    var payload: u64 = 0;
     for (sources, files) |s, *f| {
         if (!disk.validPath(s.path)) return error.InvalidPath;
         if ((try paths.getOrPut(s.path)).found_existing) return error.DuplicatePath;
         f.* = .{ .path = try a.dupe(u8, s.path), .offset = try work.table.allocate(s.size(), self.dev.capacity_bytes), .length = s.size(), .crc32c = 0 };
         bytes += try disk.padded(s.size());
+        payload += s.size();
     }
     // Every intermediate directory must remain distinct from all file names.
     for (sources) |s| {
@@ -372,12 +427,13 @@ pub fn upload(self: *Library, writer: Writer, name: []const u8, sources: []const
         .files = files,
     });
     _ = try work.table.encodedSize(work.header.table_bytes);
-    const buf = try self.allocator.alloc(u8, chunk_size);
+    const buf = try self.allocator.alignedAlloc(u8, Source.buffer_alignment, Transfer.buffer_size);
     defer self.allocator.free(buf);
+    if (writer.progress) |p| try p.update(p.ctx, .begin, payload);
     try work.reserve(bytes, &guard);
-    for (sources, files) |s, *f| try work.stream(s, f, buf, &guard);
+    for (sources, files) |s, *f| try work.stream(s, f, buf, &guard, writer.progress);
     try self.dev.flush();
-    try work.verifyFiles(files, buf, &guard);
+    try work.verifyFiles(files, buf, &guard, writer.progress);
     try self.publish(&work, &guard);
     try guard.release();
     return ref;
@@ -387,23 +443,14 @@ pub fn upload(self: *Library, writer: Writer, name: []const u8, sources: []const
 pub fn uploadDir(self: *Library, writer: Writer, name: []const u8, io: Io, dir: Io.Dir) !disk.PackRef {
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    var sources: std.ArrayList(Source) = .empty;
-    var walk = try dir.walk(a);
-    defer walk.deinit();
-    while (try walk.next(io)) |e| {
-        if (e.kind == .directory) continue;
-        if (e.kind != .file) return error.UnsupportedFile;
-        const info = try e.dir.statFile(io, e.basename, .{ .follow_symlinks = false });
-        try sources.append(a, .{ .path = try a.dupe(u8, e.path), .content = .{ .local = .{ .io = io, .dir = dir, .size = info.size } } });
-    }
-    return self.upload(writer, name, sources.items);
+    return self.upload(writer, name, try Source.walk(arena.allocator(), io, dir));
 }
 
 /// Hide the current version without freeing any blocks.
 pub fn rm(self: *Library, writer: Writer, name: []const u8) !void {
     var guard = try self.acquire(writer);
     errdefer guard.release() catch {};
+    try guard.start();
     var work = try self.latest();
     defer work.deinit();
     (try work.lookup(name)).state = .tombstoned;
@@ -416,6 +463,7 @@ pub fn rm(self: *Library, writer: Writer, name: []const u8) !void {
 pub fn gc(self: *Library, writer: Writer, dry_run: bool) !Collection {
     var guard: ?Lease = if (dry_run) null else try self.acquire(writer);
     errdefer if (guard) |*l| l.release() catch {};
+    if (guard) |*l| try l.start();
     var work = try self.latest();
     defer work.deinit();
     const now = writer.clock.now();
@@ -427,15 +475,16 @@ pub fn gc(self: *Library, writer: Writer, dry_run: bool) !Collection {
     };
     var keep: usize = 0;
     for (work.table.packs.items) |p| {
-        var pinned = false;
+        var pin: ?*const lease.Slot = null;
         if (p.state != .sealed) {
             for (slots) |*s| if (s.protects(p.ref, now)) {
-                pinned = true;
+                pin = s;
                 result.pinned_versions += 1;
                 break;
             };
+            if (writer.collection) |c| try c.visit(c.ctx, p, pin);
         }
-        if (p.state == .sealed or pinned) {
+        if (p.state == .sealed or pin != null) {
             work.table.packs.items[keep] = p;
             keep += 1;
             continue;

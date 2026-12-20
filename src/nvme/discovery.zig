@@ -2,7 +2,7 @@
 const std = @import("std");
 const ctrl = @import("controller.zig");
 const get = @import("wire.zig").get;
-pub const nqn = "nqn.2014-08.org.nvmexpress.discovery";
+pub const nqn = ctrl.discovery_nqn;
 
 pub const Entry = struct {
     trtype: u8,
@@ -53,27 +53,33 @@ pub fn discover(allocator: std.mem.Allocator, address: []const u8, port: u16, op
     const c = try ctrl.Controller.open(.{ .address = address, .port = port, .subnqn = nqn }, opt);
     defer c.close();
     for (0..4) |_| {
-        var header: [1024]u8 = undefined;
-        try c.log(0x70, 0, 0, &header);
-        const gen = get(u64, &header, 0);
-        const count = get(u64, &header, 8);
-        if (get(u16, &header, 16) != 0 or count > 65536) return error.Unsupported;
-        const records = try allocator.alloc(u8, count * 1024);
-        errdefer allocator.free(records);
-        var pos: usize = 0;
-        while (pos < records.len) {
-            const end = @min(pos + 4096, records.len);
-            try c.log(0x70, 0, 1024 + pos, records[pos..end]);
-            pos = end;
-        }
-        try c.log(0x70, 0, 0, &header);
-        if (get(u64, &header, 0) != gen or get(u64, &header, 8) != count) {
-            allocator.free(records);
-            continue;
-        }
-        const entries = try allocator.alloc(Entry, count);
-        for (entries, 0..) |*entry, i| entry.* = Entry.parse(records[i * 1024 ..][0..1024]);
-        return .{ .allocator = allocator, .generation = gen, .records = records, .entries = entries };
+        return readGeneration(allocator, c) catch |err| switch (err) {
+            error.RestartDiscovery => continue,
+            else => return err,
+        };
     }
     return error.UnstableLog;
+}
+
+fn readGeneration(allocator: std.mem.Allocator, c: ctrl.Controller) !List {
+    var header: [1024]u8 = undefined;
+    try c.log(0x70, 0, 0, &header);
+    const gen = get(u64, &header, 0);
+    const count = get(u64, &header, 8);
+    if (get(u16, &header, 16) != 0 or count > 65536) return error.Unsupported;
+    const records = try allocator.alloc(u8, count * 1024);
+    errdefer allocator.free(records);
+    var pos: usize = 0;
+    while (pos < records.len) {
+        const end = @min(pos + 4096, records.len);
+        try c.log(0x70, 0, 1024 + pos, records[pos..end]);
+        pos = end;
+    }
+    try c.log(0x70, 0, 0, &header);
+    if (get(u64, &header, 0) != gen or get(u64, &header, 8) != count) {
+        return error.RestartDiscovery;
+    }
+    const entries = try allocator.alloc(Entry, count);
+    for (entries, 0..) |*entry, i| entry.* = Entry.parse(records[i * 1024 ..][0..1024]);
+    return .{ .allocator = allocator, .generation = gen, .records = records, .entries = entries };
 }

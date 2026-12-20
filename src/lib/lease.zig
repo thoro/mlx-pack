@@ -1,9 +1,16 @@
 //! One preassigned slot per host. Callers serialize operations for the same
-//! slot. Hosts must agree on time and bound write latency below the lease.
+//! slot. Production devices must enforce write_timeout_ms across all sends
+//! of one writeAt. See docs/design.md for clock and target drain bounds.
 const std = @import("std");
 const disk = @import("format.zig");
 const BlockDev = @import("blockdev.zig").BlockDev;
 const Allocator = std.mem.Allocator;
+
+// Production writers require this budget across a whole writeAt, including
+// reconnects and splits. See the target drain and clock assumptions in docs.
+pub const write_timeout_ms = 1_000;
+const drain_ms = 500;
+const thread_io = std.Io.Threaded.global_single_threaded.io();
 
 pub const Host = struct {
     slot: u8,
@@ -184,6 +191,11 @@ pub const Lease = struct {
     index: u8,
     clock: Clock,
     slot: Slot,
+    // Only the renewal thread touches the slot while running. Publish
+    // expiration to workers only after both the write and flush succeed.
+    confirmed: std.atomic.Value(u64) = .init(0),
+    stop: std.Io.Event = .unset,
+    worker: ?std.Thread = null,
 
     fn begin(dev: BlockDev, h: Host, clock: Clock) !Lease {
         const now = clock.now();
@@ -193,7 +205,7 @@ pub const Lease = struct {
         s.lease_ms = h.lease_ms;
         // An intent must remain observable beyond its own waiting interval.
         s.expires = now + 2 * @as(u64, h.lease_ms);
-        try s.write(dev, h.slot);
+        try writeSlot(&s, dev, h.slot);
         return .{ .dev = dev, .index = h.slot, .clock = clock, .slot = s };
     }
 
@@ -212,7 +224,9 @@ pub const Lease = struct {
                 (s.started == l.slot.started and i < l.index)) return error.LeaseBusy;
         }
         l.slot.state = .held;
-        try l.extend(now);
+        // An intent announced just after the scan waits a full lease.
+        // Our held record must already be visible by its next scan.
+        try l.extend(now, @min(l.confirmationLimit(), scan_start + l.slot.lease_ms / 2));
     }
 
     /// Announce, wait strictly longer than the lease, then elect one writer.
@@ -224,28 +238,107 @@ pub const Lease = struct {
         return l;
     }
 
-    fn extend(l: *Lease, now: u64) !void {
+    // A disconnected target can finish bytes already sent. Do not clear the
+    // slot (or reuse it after a failed intent) before that window drains.
+    fn drain(err: anyerror) void {
+        if (err == error.PathLost or err == error.Timeout)
+            thread_io.sleep(.fromMilliseconds(drain_ms), .awake) catch unreachable;
+    }
+
+    fn writeSlot(slot: *const Slot, dev: BlockDev, index: u8) !void {
+        slot.write(dev, index) catch |err| {
+            drain(err);
+            return err;
+        };
+    }
+
+    fn extend(l: *Lease, now: u64, deadline: u64) !void {
+        if (now >= deadline) return error.LeaseLost;
         l.slot.heartbeat = now;
         l.slot.expires = now + l.slot.lease_ms;
-        try l.slot.write(l.dev, l.index);
-        if (l.clock.now() >= l.slot.expires) return error.LeaseLost;
+        try writeSlot(&l.slot, l.dev, l.index);
+        const end = l.clock.now();
+        // Never bridge a gap in which another host could have observed
+        // expiry, even if the late renewal itself reached disk.
+        if (end < now or end >= deadline) return error.LeaseLost;
+        l.confirmed.store(l.slot.expires, .release);
     }
 
-    /// Called between bounded I/Os. An expired writer must restart from a fresh snapshot.
-    pub fn renew(l: *Lease) !void {
+    fn confirmationLimit(l: *const Lease) u64 {
+        // Leave more than the maximum relative clock error on both the
+        // intent-to-held transition and every subsequent renewal.
+        return l.slot.expires - @min(200, l.slot.lease_ms / 10);
+    }
+
+    fn interval(l: *const Lease) u32 {
+        return @min(l.slot.interval, l.slot.lease_ms / 2);
+    }
+
+    fn renew(l: *Lease) !void {
         const now = l.clock.now();
-        if (l.slot.state != .held or now < l.slot.heartbeat or now >= l.slot.expires) return error.LeaseLost;
-        if (now - l.slot.heartbeat >= @min(l.slot.interval, l.slot.lease_ms / 2)) try l.extend(now);
+        if (l.slot.state != .held or now < l.slot.heartbeat) return error.LeaseLost;
+        if (now - l.slot.heartbeat >= l.interval())
+            try l.extend(now, l.confirmationLimit());
     }
 
-    /// Withdraw this intent, retaining the host's read pins.
+    fn run(l: *Lease) void {
+        defer l.confirmed.store(0, .release);
+        while (!l.stop.isSet()) {
+            const due = l.slot.heartbeat + l.interval();
+            const now = l.clock.now();
+            if (now < l.slot.heartbeat) return;
+            if (now < due) {
+                l.stop.waitTimeout(thread_io, .{ .duration = .{
+                    .clock = .awake,
+                    .raw = .fromMilliseconds(@intCast(due - now)),
+                } }) catch |err| switch (err) {
+                    error.Timeout => continue,
+                    error.Canceled => return,
+                };
+                return;
+            }
+            l.renew() catch return;
+        }
+    }
+
+    /// Start renewal at the lease's final address. Always pair with release.
+    pub fn start(l: *Lease) !void {
+        l.worker = try std.Thread.spawn(.{}, run, .{l});
+    }
+
+    /// Check only local state. Keep two seconds for transmission, target
+    /// drain, scheduling and clock skew on the five-second production lease.
+    pub fn check(l: *const Lease) !void {
+        const expires = l.confirmed.load(.acquire);
+        const now = l.clock.now();
+        const duration: u64 = l.slot.lease_ms;
+        const remaining = expires -| now;
+        if (remaining > duration or remaining <= duration * 2 / 5) return error.LeaseLost;
+    }
+
+    /// Guard every mutation, including the journal, table and commit page.
+    pub fn write(l: *const Lease, bytes: []const u8, off: u64) !void {
+        try l.check();
+        l.dev.writeAt(bytes, off) catch |err| {
+            drain(err);
+            return err;
+        };
+    }
+
+    /// Join renewal after the last transfer worker, then withdraw the intent.
     pub fn release(l: *Lease) !void {
+        if (l.worker) |worker| {
+            l.stop.set(thread_io);
+            worker.join();
+            l.worker = null;
+        }
+        l.confirmed.store(0, .release);
         const now = l.clock.now();
         if (now >= l.slot.expires) return;
         l.slot.state = .idle;
         l.slot.expires = 0;
         l.slot.heartbeat = now;
-        try l.slot.write(l.dev, l.index);
+        try writeSlot(&l.slot, l.dev, l.index);
     }
 };
 
@@ -281,9 +374,19 @@ test "racing intents elect one holder, renewal excludes a newcomer and expiry pe
     }
     try t.expectError(error.LeaseBusy, first.finish(t.allocator));
     try first.release();
-    ms += 21;
+    ms += 11;
+    try second.check();
+    ms += 1;
+    try t.expectError(error.LeaseLost, second.write(&@as(disk.Page, @splat(1)), 0));
+    ms += 9;
     try t.expectError(error.LeaseLost, second.renew());
     first = try Lease.acquire(t.allocator, d.dev(), a, c);
+    // A flush observed at the confirmation limit cannot grant new time.
+    const expiry = first.confirmed.load(.acquire);
+    ms = first.confirmationLimit();
+    try t.expectError(error.LeaseLost, first.extend(ms - 1, ms));
+    try t.expectEqual(expiry, first.confirmed.load(.acquire));
+    try t.expectError(error.LeaseLost, first.check());
     try first.release();
     try t.expectEqual(.idle, (try readSlot(d.dev(), 0)).state);
     try t.expectError(error.HostSlotInUse, writePins(d.dev(), .{ .slot = 0, .id = 3, .name = "c" }, &.{}, ms, true));

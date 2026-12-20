@@ -1,7 +1,7 @@
 const std = @import("std");
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
-    const path = "/tmp/claude-0/s/587087408229/scratchpad/preload-test";
+    const path = "/tmp/preload-test";
     var dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
     defer dir.close(io);
     var buf: [64]u8 = undefined;

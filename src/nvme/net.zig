@@ -73,21 +73,53 @@ pub fn configure(fd: c_int) Error!void {
         return error.Disconnected;
 }
 
-/// Connect to a numeric transport address without depending on a DNS resolver.
+pub const Buffers = struct {
+    rcvbuf: u31 = 0,
+    sndbuf: u31 = 0,
+
+    fn apply(self: Buffers, fd: c_int) Error!void {
+        inline for (.{ c.SO.RCVBUF, c.SO.SNDBUF }, .{ self.rcvbuf, self.sndbuf }) |option, n| {
+            const size: c_int = n;
+            if (size != 0 and c.setsockopt(fd, c.SOL.SOCKET, option, &size, @sizeOf(c_int)) != 0)
+                return error.Disconnected;
+        }
+    }
+
+    /// Read the effective kernel limits, including any clamping or scaling.
+    pub fn read(fd: c_int) Error!Buffers {
+        var limits: Buffers = .{};
+        inline for (.{ c.SO.RCVBUF, c.SO.SNDBUF }, .{ &limits.rcvbuf, &limits.sndbuf }) |option, dest| {
+            var size: c_int = undefined;
+            var len: c.socklen_t = @sizeOf(c_int);
+            if (c.getsockopt(fd, c.SOL.SOCKET, option, &size, &len) != 0 or size < 0)
+                return error.Disconnected;
+            dest.* = @intCast(size);
+        }
+        return limits;
+    }
+};
+
+/// Connect to a numeric address with the system's default socket buffers.
 pub fn connect(address: []const u8, port: u16, deadline: u64) Error!Stream {
+    return connectWithBuffers(address, port, deadline, .{});
+}
+
+/// Apply optional buffer requests before the TCP window scale is negotiated.
+pub fn connectWithBuffers(address: []const u8, port: u16, deadline: u64, buffers: Buffers) Error!Stream {
     const ip = std.Io.net.IpAddress.parse(address, port) catch return error.BadAddress;
     switch (ip) {
-        .ip4 => |v| return dial(c.sockaddr.in{ .addr = @bitCast(v.bytes), .port = std.mem.nativeToBig(u16, port) }, deadline),
-        .ip6 => |v| return dial(c.sockaddr.in6{ .addr = v.bytes, .port = std.mem.nativeToBig(u16, port), .scope_id = 0, .flowinfo = 0 }, deadline),
+        .ip4 => |v| return dial(c.sockaddr.in{ .addr = @bitCast(v.bytes), .port = std.mem.nativeToBig(u16, port) }, deadline, buffers),
+        .ip6 => |v| return dial(c.sockaddr.in6{ .addr = v.bytes, .port = std.mem.nativeToBig(u16, port), .scope_id = 0, .flowinfo = 0 }, deadline, buffers),
     }
 }
 
-fn dial(addr: anytype, deadline: u64) Error!Stream {
+fn dial(addr: anytype, deadline: u64, buffers: Buffers) Error!Stream {
     const fd = c.socket(addr.family, c.SOCK.STREAM, 0);
     if (fd < 0) return error.Disconnected;
     const s = Stream{ .fd = fd, .deadline = deadline };
     errdefer s.close();
     try configure(fd);
+    try buffers.apply(fd);
     switch (c.errno(c.connect(fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))))) {
         .SUCCESS => {},
         .INPROGRESS, .INTR => {
@@ -102,9 +134,16 @@ fn dial(addr: anytype, deadline: u64) Error!Stream {
     return s;
 }
 
+// One writer per direction. Read the counters only after draining the queue.
+pub const Calls = struct {
+    sends: u64 = 0,
+    receives: u64 = 0,
+};
+
 pub const Stream = struct {
     fd: c_int,
     deadline: u64,
+    calls: ?*Calls = null,
 
     /// Interrupt concurrent socket I/O while keeping the descriptor allocated.
     pub fn shutdown(s: Stream) void {
@@ -137,6 +176,8 @@ pub const Stream = struct {
     pub fn send(s: Stream, bytes: []const u8) Error!void {
         var pos: usize = 0;
         while (pos < bytes.len) {
+            if (now() >= s.deadline) return error.Timeout;
+            if (s.calls) |calls| calls.sends += 1;
             const n = c.send(s.fd, bytes[pos..].ptr, bytes.len - pos, if (darwin) 0 else c.MSG.NOSIGNAL);
             if (n > 0) {
                 pos += @intCast(n);
@@ -150,20 +191,56 @@ pub const Stream = struct {
         }
     }
 
-    /// Receive the requested bytes directly into the destination.
-    pub fn receive(s: Stream, bytes: []u8) Error!void {
-        var pos: usize = 0;
-        while (pos < bytes.len) {
-            const n = c.recv(s.fd, bytes[pos..].ptr, bytes.len - pos, 0);
+    /// Gather a header and borrowed payload, finishing any short send in order.
+    pub fn sendPair(s: Stream, header: []const u8, payload: []const u8) Error!void {
+        if (payload.len == 0) return s.send(header);
+        const parts = [_]std.posix.iovec_const{
+            .{ .base = header.ptr, .len = header.len },
+            .{ .base = payload.ptr, .len = payload.len },
+        };
+        const msg: c.msghdr_const = .{
+            .name = null,
+            .namelen = 0,
+            .iov = &parts,
+            .iovlen = parts.len,
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
+        };
+        while (true) {
+            if (now() >= s.deadline) return error.Timeout;
+            if (s.calls) |calls| calls.sends += 1;
+            const n = c.sendmsg(s.fd, &msg, if (darwin) 0 else c.MSG.NOSIGNAL);
             if (n > 0) {
-                pos += @intCast(n);
-                continue;
+                const sent: usize = @intCast(n);
+                if (sent < header.len) try s.send(header[sent..]);
+                return s.send(payload[sent -| header.len..]);
             }
+            switch (c.errno(n)) {
+                .INTR => continue,
+                .AGAIN => try s.ready(c.POLL.OUT),
+                else => return error.Disconnected,
+            }
+        }
+    }
+
+    /// Read up to bytes.len bytes, waiting for at least one.
+    pub fn receiveSome(s: Stream, bytes: []u8) Error!usize {
+        while (true) {
+            if (s.calls) |calls| calls.receives += 1;
+            const n = c.recv(s.fd, bytes.ptr, bytes.len, 0);
+            if (n > 0) return @intCast(n);
             switch (c.errno(n)) {
                 .INTR => continue,
                 .AGAIN => try s.ready(c.POLL.IN),
                 else => return error.Disconnected,
             }
         }
+    }
+
+    /// Receive the requested bytes directly into the destination.
+    pub fn receive(s: Stream, bytes: []u8) Error!void {
+        var pos: usize = 0;
+        while (pos < bytes.len) pos += try s.receiveSome(bytes[pos..]);
     }
 };

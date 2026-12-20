@@ -10,7 +10,7 @@ pub const Decision = struct {
     resolved: enum { local, remote },
 };
 
-// Prefixes of the 64-bit libc statfs ABI through f_bavail. Leave room for
+// Prefixes of the 64-bit libc statfs ABI through f_fsid. Leave room for
 // the unused fields including Darwin's two MAXPATHLEN mount names.
 const StatFs = if (@import("builtin").os.tag == .macos) extern struct {
     bsize: u32,
@@ -18,6 +18,9 @@ const StatFs = if (@import("builtin").os.tag == .macos) extern struct {
     blocks: u64,
     bfree: u64,
     bavail: u64,
+    files: u64,
+    ffree: u64,
+    fsid: [2]i32,
     rest: [4096]u8,
 } else extern struct {
     fs_type: u64,
@@ -25,9 +28,21 @@ const StatFs = if (@import("builtin").os.tag == .macos) extern struct {
     blocks: u64,
     bfree: u64,
     bavail: u64,
+    files: u64,
+    ffree: u64,
+    fsid: [2]i32,
     rest: [128]u8,
 };
 extern "c" fn statfs(path: [*:0]const u8, buf: *StatFs) c_int;
+
+extern "c" fn fstatfs(fd: std.c.fd_t, buf: *StatFs) c_int;
+
+/// Identify the filesystem of an open directory and its available capacity.
+pub fn space(dir: std.Io.Dir) !struct { id: u64, available: u64, block_size: u64 } {
+    var fs: StatFs = undefined;
+    if (fstatfs(dir.handle, &fs) != 0 or fs.bsize == 0) return error.StatFsFailed;
+    return .{ .id = @bitCast(fs.fsid), .available = fs.bavail *| fs.bsize, .block_size = fs.bsize };
+}
 
 /// Available space for this user, measured on the cache filesystem.
 pub fn available(dir: []const u8) !u64 {

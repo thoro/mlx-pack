@@ -5,14 +5,12 @@ const io = t.io;
 const Lib = @import("library.zig");
 const disk = Lib.disk;
 const Device = @import("blockdev_file.zig");
-const reader: Lib.lease.Host = .{ .slot = 7, .id = 42, .name = "spark", .heartbeat_ms = 100 };
+const reader: Lib.lease.Host = .{ .slot = 7, .id = 42, .name = "reader", .heartbeat_ms = 100 };
 
 const Time = struct {
     ms: u64 = 10_000,
-    tick: u32 = 0,
     fn now(ptr: *anyopaque) u64 {
         const self: *Time = @ptrCast(@alignCast(ptr));
-        self.ms += self.tick;
         return self.ms;
     }
     fn sleep(ptr: *anyopaque, n: u64) !void {
@@ -51,7 +49,7 @@ test "upload many odd sizes on 512 and 4096 byte devices and batch arbitrary ran
     for ([_]u32{ 512, 4096 }) |lba| {
         var d = try Device.create(io, tmp.dir, "ns", 64 << 20, lba);
         defer d.close();
-        var time: Time = .{ .tick = 1 };
+        var time: Time = .{};
         const writer = time.writer();
         try Lib.format(io, d.dev(), .{});
         var lib = try Lib.open(a, d.dev());
@@ -215,7 +213,7 @@ test "replace and remove retain pinned bytes until three heartbeats pass, then f
     try t.expectEqualStrings("first", &b);
     try lib.revalidate(old);
     const slot = try Lib.lease.readSlot(d.dev(), reader.slot);
-    try t.expectEqualStrings("spark", slot.name());
+    try t.expectEqualStrings("reader", slot.name());
     time.ms = slot.heartbeat + 300;
     try t.expectEqual(0, (try lib.gc(w, true)).versions);
     time.ms += 1;
@@ -228,6 +226,100 @@ test "replace and remove retain pinned bytes until three heartbeats pass, then f
     _ = try lib.upload(w, "new", &.{source("y", &big)});
     try t.expectEqual(old.offset, (try lib.stat("new", "y")).offset);
     try t.expectError(error.PackChanged, lib.heartbeat(reader, &.{ref}, w.clock));
+}
+
+test "create-only reloads under the lease and can reuse a pinned tombstone" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try Device.create(io, tmp.dir, "ns", 4 << 20, 4096);
+    defer d.close();
+    var lib = try init(&d);
+    defer lib.deinit();
+    var stale = try Lib.open(a, d.dev());
+    defer stale.deinit();
+    var time: Time = .{};
+    var create = time.writer();
+    create.create_only = true;
+    const first = try lib.upload(create, "key", &.{source("f", "first")});
+
+    // The second snapshot predates creation. Refuse even before reservation.
+    d.fault = .{ .op = .write, .off = disk.journal_offset };
+    try t.expectError(error.PackExists, stale.upload(create, "key", &.{source("f", "second")}));
+    try t.expect(d.fault != null);
+    d.fault = null;
+    try stale.refresh();
+    try t.expectEqual(first.generation, stale.header.generation);
+    try t.expectEqual(.idle, (try Lib.lease.readSlot(d.dev(), create.host.slot)).state);
+    const old = try stale.openFile("key", "f");
+    try stale.heartbeat(reader, &.{first}, create.clock);
+    try lib.rm(time.writer(), "key");
+
+    // Now the stale snapshot still sees a sealed name, but the latest does not.
+    const next = try stale.upload(create, "key", &.{source("f", "new")});
+    try t.expectEqual(first.id, next.id);
+    try t.expect(next.generation > first.generation);
+    try t.expect(old.offset != (try stale.stat("key", "f")).offset);
+    try t.expectEqual(1, (try stale.gc(time.writer(), false)).pinned_versions);
+    var buf: [5]u8 = undefined;
+    _ = try old.readAt(&buf, 0);
+    try t.expectEqualStrings("first", &buf);
+    try stale.verify("key");
+}
+
+test "format requires room for a complete allocation after both table copies" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try Device.create(io, tmp.dir, "ns", 4 << 20, 4096);
+    defer d.close();
+    const opts: Lib.FormatOptions = .{ .table_bytes = 1 << 20 };
+    try Lib.format(io, d.dev(), opts);
+    var lib = try Lib.open(a, d.dev());
+    defer lib.deinit();
+    var dev = d.dev();
+    dev.capacity_bytes = lib.header.dataOffset();
+    try t.expectError(error.InvalidGeometry, Lib.format(io, dev, opts));
+    dev.capacity_bytes += disk.alignment - disk.page;
+    try t.expectError(error.InvalidGeometry, Lib.format(io, dev, opts));
+    try lib.refresh();
+    dev.capacity_bytes += disk.page;
+    try Lib.format(io, dev, opts);
+    var exact = try Lib.open(a, dev);
+    defer exact.deinit();
+    try t.expectEqual(disk.alignment, try exact.availableBytes());
+}
+
+test "a failed second table write leaves the previous snapshot readable" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try Device.create(io, tmp.dir, "ns", 64 << 20, 4096);
+    defer d.close();
+    try Lib.format(io, d.dev(), .{ .table_bytes = 24 << 20 });
+    var lib = try Lib.open(a, d.dev());
+    defer lib.deinit();
+    var time: Time = .{};
+    const w = time.writer();
+    _ = try lib.upload(w, "old", &.{source("f", "keep")});
+
+    // Maximal on-disk paths cross the 16 MiB boundary with few records.
+    var sources: [256]Lib.Source = undefined;
+    const paths = try a.alloc([65535]u8, sources.len);
+    defer a.free(paths);
+    for (paths, &sources, 0..) |*path, *s, i| {
+        @memset(path, 'x');
+        _ = try std.fmt.bufPrint(path, "{d}", .{i});
+        s.* = source(path, "");
+    }
+    var inactive = lib.header;
+    inactive.active ^= 1;
+    d.fault = .{ .op = .write, .off = inactive.tableOffset() + disk.default_table_bytes };
+    try t.expectError(error.Io, lib.upload(w, "large", &sources));
+    try lib.refresh();
+    try t.expectEqual(2, lib.header.generation);
+    try lib.verify("old");
+    _ = try lib.upload(w, "large", &sources);
+    try lib.refresh();
+    try t.expect(lib.header.used > disk.default_table_bytes);
+    try t.expectEqual(sources.len, (try lib.listFiles("large")).len);
 }
 
 test "invalid geometry, duplicate paths, full metadata and data are refused before publication" {
@@ -413,4 +505,93 @@ test "load a configured pack into local cache while keeping another file remote"
     }
     try lib.heartbeat(reader, &.{}, w.clock);
     try t.expectEqual(0, (try Lib.lease.readSlot(d.dev(), reader.slot)).count);
+}
+
+test "reassert compares every file, confirms only survivors and respects lease continuity" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try Device.create(io, tmp.dir, "ns", 4 << 20, 4096);
+    defer d.close();
+    var lib = try init(&d);
+    defer lib.deinit();
+    var time: Time = .{};
+    const w = time.writer();
+    const refs = [_]disk.PackRef{
+        try lib.upload(w, "m", &.{ source("x", "old"), source("y", "more") }),
+        try lib.upload(w, "n", &.{source("z", "keep")}),
+    };
+    try lib.heartbeat(reader, &refs, w.clock);
+    var writer = try Lib.open(a, d.dev());
+    defer writer.deinit();
+    try writer.rm(w, "m");
+    var intact: [2]bool = undefined;
+    try lib.reassert(d.dev(), reader, &refs, w.clock, &intact);
+    try t.expectEqualSlices(bool, &.{ true, true }, &intact);
+    time.ms += 301;
+    try lib.reassert(d.dev(), reader, &refs, w.clock, &intact);
+    try t.expectEqualSlices(bool, &.{ false, true }, &intact);
+    const slot = try Lib.lease.readSlot(d.dev(), reader.slot);
+    try t.expect(slot.confirmed and slot.count == 1 and slot.refs[0].eql(refs[1]));
+    try t.expectEqual(1, (try writer.gc(w, false)).versions);
+
+    // Keep the ref and change just one field in the expected metadata.
+    const expected = &lib.table.packs.items[1].files[0];
+    inline for (.{ "crc32c", "offset", "length" }) |field| {
+        @field(expected, field) ^= 1;
+        try lib.reassert(d.dev(), reader, &refs, w.clock, &intact);
+        try t.expectEqualSlices(bool, &.{ false, false }, &intact);
+        try t.expectEqual(0, (try Lib.lease.readSlot(d.dev(), reader.slot)).count);
+        @field(expected, field) ^= 1;
+        try lib.reassert(d.dev(), reader, &refs, w.clock, &intact);
+        try t.expectEqualSlices(bool, &.{ false, true }, &intact);
+    }
+    d.fault = .{ .op = .read, .off = writer.header.tableOffset(), .corrupt = true };
+    try t.expectError(error.LibraryChanged, lib.reassert(d.dev(), reader, &refs, w.clock, &intact));
+}
+
+test "parallel transfer failures drain outstanding work before release or cache publication" {
+    const Cache = @import("cache.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try Device.create(io, tmp.dir, "ns", 32 << 20, 4096);
+    defer d.close();
+    var lib = try init(&d);
+    defer lib.deinit();
+    var time: Time = .{};
+    var w = time.writer();
+    const data = try a.alloc(u8, (9 << 20) + 77);
+    defer a.free(data);
+    var rng = std.Random.DefaultPrng.init(11);
+    rng.random().bytes(data);
+    const input = [_]Lib.Source{source("f", data)};
+    const start = lib.table.high_water;
+    d.fault = .{ .op = .write, .off = start + (5 << 20), .prefix = 100 };
+    try t.expectError(error.Io, lib.upload(w, "m", &input));
+    try t.expectEqual(.idle, (try Lib.lease.readSlot(d.dev(), w.host.slot)).state);
+
+    const Stop = struct {
+        fn update(_: *anyopaque, phase: Lib.Progress.Phase, _: u64) !void {
+            if (phase == .readback) return error.Interrupted;
+        }
+    };
+    w.progress = .{ .ctx = &time, .update = Stop.update };
+    try t.expectError(error.Interrupted, lib.upload(w, "m", &input));
+    w.progress = null;
+    try tmp.dir.writeFile(io, .{ .sub_path = "short", .data = data[0 .. 5 << 20] });
+    const short = Lib.Source{ .path = "short", .content = .{ .local = .{ .io = io, .dir = tmp.dir, .size = data.len } } };
+    try t.expectError(error.SourceChanged, lib.upload(w, "m", &.{short}));
+    try lib.refresh();
+    try t.expectEqual(1, lib.header.generation);
+    try t.expectEqual(.idle, (try Lib.lease.readSlot(d.dev(), w.host.slot)).state);
+
+    _ = try lib.upload(w, "m", &input);
+    const file = try lib.openFile("m", "f");
+    try t.expectEqual(disk.Crc.hash(data), file.crc32c);
+    const cache: Cache = .{ .dir = tmp.dir, .io = io, .allocator = a };
+    d.fault = .{ .op = .read, .off = file.offset + (6 << 20) };
+    try t.expectError(error.Io, cache.ensure(file, "f"));
+    try t.expectEqual(.missing, try cache.state(file, "f", false));
+    const path = try cache.ensure(file, "f");
+    defer a.free(path);
+    try t.expectEqual(.cached, try cache.state(file, "f", true));
 }

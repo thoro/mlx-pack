@@ -20,4 +20,4 @@ Output, identical for `-lc` and `-lc++`:
 
 Why: `std.posix.system` is `std.c` when libc is linked, and `std/Io/Threaded.zig` calls `posix.system.openat64` / `preadv64` / `pread64`.
 
-Still to check: macOS `DYLD_INSERT_LIBRARIES` with `__interpose` on our mlx-serve build (hardened runtime off?).
+On macOS, `DYLD_INSERT_LIBRARIES` with `__interpose` was checked with an ad hoc signed mlx-serve build without hardened runtime. It loaded a model through the library with the same output as from local files.

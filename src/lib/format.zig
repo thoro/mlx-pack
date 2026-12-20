@@ -6,7 +6,7 @@ const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 
-pub const Crc = std.hash.crc.@"CRC-32/ISCSI";
+pub const Crc = @import("crc32c.zig").Crc;
 pub const page = 4096;
 pub const Page = [page]u8;
 pub const alignment = 16384;
@@ -133,14 +133,23 @@ pub fn padded(n: u64) !u64 {
     return std.mem.alignForward(u64, n, alignment);
 }
 
-/// Accept only relative, normalized paths suitable for extraction under the cache.
-pub fn validPath(path: []const u8) bool {
-    if (path.len == 0 or path.len > 65535 or std.mem.findScalar(u8, path, 0) != null) return false;
+fn checkPath(path: []const u8, max_path: usize, max_component: usize) bool {
+    if (path.len == 0 or path.len > max_path or std.mem.findScalar(u8, path, 0) != null) return false;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |p| {
-        if (p.len == 0 or std.mem.eql(u8, p, ".") or std.mem.eql(u8, p, "..")) return false;
+        if (p.len == 0 or p.len > max_component or std.mem.eql(u8, p, ".") or std.mem.eql(u8, p, "..")) return false;
     }
     return true;
+}
+
+/// Keep the on-disk u16 string limit for upload and existing snapshots.
+pub fn validPath(path: []const u8) bool {
+    return checkPath(path, 65535, 65535);
+}
+
+/// Apply the same rules with tighter byte limits for local extraction.
+pub fn validLocalPath(path: []const u8) bool {
+    return checkPath(path, 4095, 255);
 }
 
 /// A pack name occupies a single component in the virtual directory.
@@ -295,5 +304,12 @@ test "Castagnoli check vector and table bounds" {
     try t.expectError(error.TableRegionFull, table.encodedSize(15));
     try t.expectError(error.NoSpaceLeft, table.allocate(1, alignment));
     try t.expectError(error.OutOfRange, padded(std.math.maxInt(u64)));
+    var path: [4097]u8 = @splat('x');
+    try t.expect(validLocalPath(path[0..255]));
+    try t.expect(!validLocalPath(path[0..256]));
+    for (0..2048) |i| path[2 * i + 1] = '/';
+    try t.expect(validLocalPath(path[0..4095]));
+    try t.expect(validPath(&path));
+    try t.expect(!validLocalPath(&path));
     for ([_][]const u8{ "", "/abc", "../abc", "dir/../x", "a//b", "x/.", "a\x00b" }) |p| try t.expect(!validPath(p));
 }
